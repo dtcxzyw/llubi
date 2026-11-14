@@ -139,6 +139,31 @@ npm run test:e2e   # Playwright tests (build first)
 npm run smoke      # headless wasm API test (build wasm first)
 ```
 
+## Modern Web Guidance (mandatory for frontend work)
+
+All HTML, CSS, and client-side JavaScript changes in `web/` must follow
+[GoogleChrome/modern-web-guidance](https://github.com/googlechrome/modern-web-guidance)
+before writing or changing the implementation.
+
+- Use the installed `modern-web-guidance` skill when available (`npx -y
+  modern-web-guidance@latest install` installs it for the current agent).
+  Otherwise invoke the same CLI directly.
+- Search first with a focused 2–5 word capability query, then retrieve the
+  matching guide(s), including any broader discipline guide:
+  `npx -y modern-web-guidance@latest search "light dismiss dialog"` and
+  `npx -y modern-web-guidance@latest retrieve "dialog"`.
+- Apply the guide's mandatory patterns, accessibility requirements, Baseline
+  limits, and documented fallbacks. Do not substitute legacy or ad hoc
+  implementations when a guide covers the task.
+- Use `npx -y modern-web-guidance@latest legacy-scan web/src web/index.html`
+  for broad audits, and verify each finding against the guide rubric before
+  changing code.
+- Run the relevant typecheck, build, and Playwright tests after frontend
+  changes.
+- When handing back frontend work, add a `### Modern Web Guidance` section
+  naming the guide IDs that shaped the change and the non-obvious rules or
+  fallbacks that were applied.
+
 ## CI and GitHub Pages
 
 `.github/workflows/pages.yml`:
