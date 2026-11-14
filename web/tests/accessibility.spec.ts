@@ -496,6 +496,8 @@ test('enlarges primary controls on touch screens', async ({ browser }) => {
     page.locator('#params-toggle'),
     page.locator('#run-command'),
     page.getByRole('button', { name: 'Parameters' }),
+    page.locator('#copy-checks'),
+    page.locator('.trace-line').first(),
   ]) {
     const box = await locator.boundingBox();
     expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
@@ -608,4 +610,102 @@ test('keeps toggles and the active option visible in forced colors', async ({
       (element) => getComputedStyle(element).outlineStyle,
     ),
   ).toBe('solid');
+});
+
+test('keeps form controls at 16px or larger to avoid mobile zoom', async ({
+  page,
+}) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  await page.locator('#examples-toggle').click();
+
+  for (const id of [
+    'theme-select',
+    'opt-entry',
+    'opt-argv0',
+    'opt-argv',
+    'opt-max-mem',
+    'opt-undef',
+    'examples-filter',
+  ]) {
+    const size = await page
+      .locator(`#${id}`)
+      .evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize));
+    expect(size, id).toBeGreaterThanOrEqual(16);
+  }
+});
+
+test('names and focuses the scrollable output and license regions', async ({
+  page,
+}) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+
+  for (const [id, name] of [
+    ['print-output', 'Program output'],
+    ['other-output', 'Interpreter output'],
+  ] as const) {
+    const region = page.locator(`#${id}`);
+    await expect(region).toHaveAttribute('role', 'region');
+    await expect(region).toHaveAttribute('tabindex', '0');
+    await expect(region).toHaveAccessibleName(name);
+  }
+
+  await page.getByRole('button', { name: 'Licenses' }).click();
+  const details = page.locator('#licenses-body details').first();
+  await details.locator('summary').click();
+  const licenseText = details.locator('.license-text');
+  await expect(licenseText).toHaveAttribute('role', 'region');
+  await expect(licenseText).toHaveAttribute('tabindex', '0');
+  await expect(licenseText).toHaveAccessibleName(/license text$/);
+  await licenseText.focus();
+  await page.keyboard.press('PageDown');
+  await expect
+    .poll(() => licenseText.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(0);
+});
+
+test('exposes toolbar groups and separators', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  const toolbar = page.getByRole('toolbar', { name: 'Execution controls' });
+  for (const name of ['Run mode', 'Execution', 'Test command', 'Options']) {
+    await expect(toolbar.getByRole('group', { name })).toBeAttached();
+  }
+  await expect(toolbar.getByRole('separator')).toHaveCount(3);
+});
+
+test('keeps the obscured editor out of the narrow examples overlay', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.locator('#examples-toggle').click();
+  await expect(page.locator('#examples-panel')).toHaveClass(/is-open/);
+  expect(
+    await page
+      .locator('.editor-stack')
+      .evaluate((element) => (element as HTMLElement).inert),
+  ).toBe(true);
+  await expect(page.locator('#examples-filter')).toBeFocused();
+
+  for (let index = 0; index < 8; index += 1) {
+    await page.keyboard.press('Tab');
+    await expect(page.locator('.cm-content')).not.toBeFocused();
+  }
+
+  await page.locator('#examples-builtin .example-item').first().focus();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#examples-toggle')).toBeFocused();
+  await expect(page.locator('#examples-panel')).toHaveAttribute(
+    'aria-hidden',
+    'true',
+  );
+  expect(
+    await page
+      .locator('.editor-stack')
+      .evaluate((element) => (element as HTMLElement).inert),
+  ).toBe(false);
 });

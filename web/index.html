@@ -23,7 +23,9 @@
               ? 'dark'
               : 'light'
             : choice;
-        document.documentElement.dataset.theme = effective;
+        if (choice !== 'system')
+          document.documentElement.dataset.theme = effective;
+        else delete document.documentElement.dataset.theme;
         document
           .querySelector('meta[name="color-scheme"]')
           ?.setAttribute(
@@ -48,7 +50,6 @@
             <span class="theme-label">Theme</span>
             <select
               id="theme-select"
-              aria-label="Theme"
               title="Theme; System follows the OS light or dark appearance"
             >
               <option value="system">System</option>
@@ -114,47 +115,73 @@
           >Auto-run executes after edits stop. Control or Command plus Enter always
           runs immediately.</span
         >
-        <button
-          id="run"
-          class="primary"
-          type="button"
-          hidden
-          title="Run (Ctrl/Cmd+Enter)"
-          aria-keyshortcuts="Control+Enter Meta+Enter"
-        >
-          Run
-        </button>
-        <button id="stop" class="secondary" type="button" hidden>Stop</button>
-        <div
-          class="run-command-wrap"
-          title="Command for the current run, ready to paste into a lit test"
-        >
+        <span class="toolbar-separator" role="separator" aria-orientation="vertical"></span>
+        <div class="toolbar-group" role="group" aria-label="Execution">
           <button
-            id="run-command"
-            class="run-command"
+            id="run"
+            class="primary"
             type="button"
-            title="Copy test command"
-          ><span id="run-command-text"
-            >; RUN: llubi --verbose &lt; %s 2&gt;&amp;1 | FileCheck %s</span
-          ></button>
-          <button id="copy-run" class="copy-button" type="button" aria-label="Copy test command">
-            copy
+            hidden
+            title="Run (Ctrl/Cmd+Enter)"
+            aria-keyshortcuts="Control+Enter Meta+Enter"
+          >
+            Run
+          </button>
+          <button id="stop" class="secondary" type="button" hidden>Stop</button>
+        </div>
+        <span class="toolbar-separator" role="separator" aria-orientation="vertical"></span>
+        <div
+          class="toolbar-group toolbar-command"
+          role="group"
+          aria-label="Test command"
+        >
+          <div
+            class="run-command-wrap"
+            title="Command for the current run, ready to paste into a lit test"
+          >
+            <button
+              id="run-command"
+              class="run-command"
+              type="button"
+              title="Copy test command"
+              command="--copy"
+              commandfor="run-command"
+              aria-describedby="run-command-help"
+            ><span id="run-command-text"
+              >; RUN: llubi --verbose &lt; %s 2&gt;&amp;1 | FileCheck %s</span
+            ></button>
+            <button
+              id="copy-run"
+              class="copy-button"
+              type="button"
+              aria-label="Copy test command"
+              command="--copy"
+              commandfor="run-command"
+            >
+              copy
+            </button>
+          </div>
+          <span id="run-command-help" class="sr-only"
+            >Copies the test command for the current run to the clipboard.</span
+          >
+        </div>
+        <span class="toolbar-separator" role="separator" aria-orientation="vertical"></span>
+        <div class="toolbar-group" role="group" aria-label="Options">
+          <button
+            id="params-toggle"
+            class="secondary"
+            type="button"
+            aria-expanded="false"
+            aria-controls="params"
+          >
+            Parameters
           </button>
         </div>
-        <button
-          id="params-toggle"
-          class="secondary"
-          type="button"
-          aria-expanded="false"
-          aria-controls="params"
-        >
-          Parameters
-        </button>
       </section>
 
-      <section id="params" class="params" hidden aria-label="llubi parameters">
+      <section id="params" class="params" hidden aria-labelledby="params-title">
         <div class="params-head">
-          <h2 class="params-title">llubi parameters</h2>
+          <h2 class="params-title" id="params-title">llubi parameters</h2>
           <a
             class="doc-link"
             href="https://llvm.org/docs/CommandGuide/llubi.html"
@@ -183,6 +210,9 @@
                 aria-controls="entry-menu"
                 spellcheck="false"
                 autocomplete="off"
+                autocorrect="off"
+                autocapitalize="none"
+                enterkeyhint="done"
                 placeholder="main"
                 aria-describedby="entry-help"
               />
@@ -213,7 +243,16 @@
               title="Override the argv[0] value passed into the executing program."
               >argv0</span
             >
-            <input id="opt-argv0" type="text" spellcheck="false" placeholder="llubi" />
+            <input
+              id="opt-argv0"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+              enterkeyhint="done"
+              placeholder="llubi"
+            />
           </label>
           <label class="wide" for="opt-argv">
             <span
@@ -221,7 +260,14 @@
               title="The optional arguments passed to the program as command-line arguments. Enter one argument per line."
               >argv (one per line)</span
             >
-            <textarea id="opt-argv" rows="2" spellcheck="false"></textarea>
+            <textarea
+              id="opt-argv"
+              rows="2"
+              spellcheck="false"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+            ></textarea>
           </label>
           <div class="param-field">
             <label
@@ -369,12 +415,13 @@
               <option value="zero">zero</option>
             </select>
           </label>
-          <label for="opt-nan">
+          <div class="param-field">
             <span class="field-label">
-              <span
+              <label
+                for="opt-nan"
                 class="param-help"
                 title="Set the behavior for payload-preserving floating-point NaN values. nondet: randomly choose a valid result (default). preferred: set the quiet bit and use an all-zero payload. quieting: set the quiet bit and copy the payload from a NaN input. unchanged: copy the quiet bit and payload from a NaN input. target-specific: set the quiet bit and pick a known target-specific payload."
-                >NaN behavior</span
+                >NaN behavior</label
               >
               <a
                 class="doc-link inline"
@@ -393,7 +440,7 @@
               <option value="unchanged">unchanged</option>
               <option value="target-specific">target-specific</option>
             </select>
-          </label>
+          </div>
           <label class="check" for="opt-deterministic">
             <input id="opt-deterministic" type="checkbox" />
             <span
@@ -426,10 +473,12 @@
 
       <main id="split" class="split">
         <div id="param-help-descriptions" class="sr-only"></div>
-        <section class="pane editor-pane" aria-label="LLVM IR editor">
+        <section class="pane editor-pane" aria-labelledby="editor-pane-title">
           <div class="pane-header">
             <span class="pane-title-group">
-              <h2 class="pane-title">LLVM IR</h2>
+              <h2 class="pane-title" id="editor-pane-title">
+                LLVM IR<span class="sr-only"> editor</span>
+              </h2>
               <button
                 id="examples-toggle"
                 class="pane-action"
@@ -445,52 +494,59 @@
           <div class="editor-body">
             <aside
               id="examples-panel"
-            class="examples-panel"
-            aria-label="LLVM IR examples"
-            aria-hidden="true"
-            inert
-          >
-            <div class="examples-head">
-              <h2 class="params-title">Examples</h2>
-              <button
-                id="examples-close"
-                class="copy-button"
-                type="button"
-                aria-label="Close examples"
-              >
-                close
-              </button>
-            </div>
-            <search class="examples-search">
-              <input
-                id="examples-filter"
-                class="examples-filter"
-                type="search"
-                aria-label="Filter examples"
-                placeholder="Filter examples"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <div class="examples-body">
-                <h3 id="examples-builtin-title" class="examples-group-title">
-                  Built-in examples
-                </h3>
-                <ul
-                  id="examples-builtin"
-                  class="examples-list"
-                  aria-labelledby="examples-builtin-title"
-                ></ul>
-                <h3 id="examples-tests-title" class="examples-group-title">
-                  llubi tests
-                </h3>
-                <ul
-                  id="examples-tests"
-                  class="examples-list"
-                  aria-labelledby="examples-tests-title"
-                ></ul>
-                <p id="examples-empty" class="empty" hidden>No matching examples.</p>
+              class="examples-panel"
+              aria-labelledby="examples-title"
+              aria-hidden="true"
+              inert
+            >
+              <div class="examples-head">
+                <h2 class="params-title" id="examples-title">Examples</h2>
+                <button
+                  id="examples-close"
+                  class="copy-button"
+                  type="button"
+                  aria-label="Close examples"
+                >
+                  close
+                </button>
               </div>
-            </search>
+              <search class="examples-search">
+                <label class="sr-only" for="examples-filter">Filter examples</label>
+                <input
+                  id="examples-filter"
+                  class="examples-filter"
+                  type="search"
+                  placeholder="Filter examples"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  enterkeyhint="search"
+                  spellcheck="false"
+                />
+                <div class="examples-body">
+                  <h3 id="examples-builtin-title" class="examples-group-title">
+                    Built-in examples
+                  </h3>
+                  <ul
+                    id="examples-builtin"
+                    class="examples-list"
+                    role="list"
+                    aria-labelledby="examples-builtin-title"
+                  ></ul>
+                  <h3 id="examples-tests-title" class="examples-group-title">
+                    llubi tests
+                  </h3>
+                  <ul
+                    id="examples-tests"
+                    class="examples-list"
+                    role="list"
+                    aria-labelledby="examples-tests-title"
+                  ></ul>
+                  <p id="examples-empty" class="empty" hidden>
+                    No matching examples.
+                  </p>
+                </div>
+              </search>
             </aside>
             <div class="editor-stack">
               <nav
@@ -521,9 +577,9 @@
           aria-valuemax="80"
           tabindex="0"
         ></div>
-        <section class="pane output-pane" aria-label="Execution output">
+        <section class="pane output-pane" aria-labelledby="output-pane-title">
           <div class="pane-header">
-            <h2 class="pane-title">Output</h2>
+            <h2 class="pane-title" id="output-pane-title">Output</h2>
             <span class="pane-status">
               <span id="status" class="status">starting...</span>
               <span id="output-meta" class="pane-meta"></span>
@@ -532,6 +588,8 @@
                 class="copy-button"
                 type="button"
                 title="Copy generated FileCheck lines"
+                command="--copy"
+                commandfor="check-lines-source"
                 disabled
               >
                 copy check lines
@@ -558,8 +616,20 @@
           </div>
           <div id="output" class="output-split">
             <section class="output-section print-section">
-              <h3 class="output-section-header">Program output</h3>
-              <div id="print-output" class="output-scroll"></div>
+              <h3
+                class="output-section-header"
+                id="print-output-title"
+                tabindex="-1"
+              >
+                Program output
+              </h3>
+              <div
+                id="print-output"
+                class="output-scroll"
+                role="region"
+                aria-labelledby="print-output-title"
+                tabindex="0"
+              ></div>
             </section>
             <div
               id="output-resizer"
@@ -572,8 +642,20 @@
               tabindex="0"
             ></div>
             <section class="output-section other-section">
-              <h3 class="output-section-header">Interpreter output</h3>
-              <div id="other-output" class="output-scroll"></div>
+              <h3
+                class="output-section-header"
+                id="other-output-title"
+                tabindex="-1"
+              >
+                Interpreter output
+              </h3>
+              <div
+                id="other-output"
+                class="output-scroll"
+                role="region"
+                aria-labelledby="other-output-title"
+                tabindex="0"
+              ></div>
             </section>
           </div>
         </section>
@@ -582,6 +664,7 @@
     <div id="param-tooltip" class="param-tooltip" role="tooltip" hidden></div>
     <span id="status-live" class="sr-only" role="status"></span>
     <span id="copy-status" class="sr-only" role="status"></span>
+    <pre id="check-lines-source" hidden></pre>
     <dialog
       id="licenses-dialog"
       class="licenses-dialog"
@@ -607,6 +690,7 @@
         </button>
       </div>
       <div id="licenses-body" class="licenses-body"></div>
+      <span id="dialog-status" class="sr-only" role="status"></span>
     </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>

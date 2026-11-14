@@ -35,11 +35,13 @@ const modeAuto = byId<HTMLButtonElement>('mode-auto');
 const modeManual = byId<HTMLButtonElement>('mode-manual');
 const statusElement = byId<HTMLElement>('status');
 const statusLive = byId<HTMLElement>('status-live');
+const dialogStatus = byId<HTMLElement>('dialog-status');
 const paramsToggle = byId<HTMLButtonElement>('params-toggle');
 const paramsPanel = byId<HTMLElement>('params');
 const langRefBar = byId<HTMLElement>('langref');
 const paramTooltip = byId<HTMLElement>('param-tooltip');
 const copyStatus = byId<HTMLElement>('copy-status');
+const checkLinesSource = byId<HTMLElement>('check-lines-source');
 const skipLink = byId<HTMLAnchorElement>('skip-link');
 const paramHelpDescriptions = byId<HTMLElement>('param-help-descriptions');
 const licensesToggle = byId<HTMLButtonElement>('licenses-toggle');
@@ -77,9 +79,13 @@ const themeSelect = byId<HTMLSelectElement>('theme-select');
 const splitElement = byId<HTMLElement>('split');
 const splitter = byId<HTMLElement>('splitter');
 const leftPane = document.querySelector<HTMLElement>('.editor-pane');
+const editorStack = document.querySelector<HTMLElement>('.editor-stack');
+const narrowExamplesQuery = window.matchMedia('(max-width: 820px)');
 
 if (!leftPane) throw new Error('editor pane is missing');
+if (!editorStack) throw new Error('editor stack is missing');
 const editorPane = leftPane;
+const editorStackElement = editorStack;
 
 const optionInputs = {
   entryFunction: entryInput,
@@ -195,12 +201,22 @@ const copyFeedbackTimers = new WeakMap<HTMLButtonElement, number>();
 let copyStatusTimer: number | undefined;
 let lastCopyStatus = '';
 let suppressOutputSync = false;
+let outputRenderToken = 0;
 let refreshToolbarTabStop: () => void = () => {};
 let runCommandOverflowObserver: ResizeObserver | null = null;
 let pendingIRStorage: number | undefined;
 let pendingIRValue = '';
 const traceRowsByLine = new Map<number, HTMLElement>();
 const printRowsByLine = new Map<number, HTMLElement>();
+const exampleTruncationObserver = new ResizeObserver((entries) => {
+  for (const entry of entries) {
+    const item = entry.target as HTMLElement;
+    item.classList.toggle(
+      'is-truncated',
+      item.scrollWidth > item.clientWidth,
+    );
+  }
+});
 
 const BUILTIN_EXAMPLES: ExampleEntry[] = [
   { name: 'Hello world', ir: HELLO_IR },
@@ -281,6 +297,7 @@ async function start(): Promise<void> {
   examplesToggle.addEventListener('click', toggleExamplesPanel);
   examplesClose.addEventListener('click', () => closeExamplesPanel(true));
   examplesFilter.addEventListener('input', renderExamples);
+  narrowExamplesQuery.addEventListener('change', syncExamplesOverlayInert);
   for (const list of [examplesBuiltin, examplesTests]) {
     list.addEventListener('keydown', onExampleListKeydown);
   }
@@ -303,28 +320,21 @@ async function start(): Promise<void> {
       (paramsPanel.contains(document.activeElement) ||
         document.activeElement === paramsToggle)
     ) {
-      setParamsOpen(false);
       paramsToggle.focus();
+      setParamsOpen(false);
     }
   });
-  copyRunButton.addEventListener('click', () =>
-    copyText(runCommandElement.textContent ?? '', copyRunButton),
-  );
-  runCommandElement.addEventListener('click', () =>
-    copyText(runCommandElement.textContent ?? '', copyRunButton),
-  );
-  copyChecksButton.addEventListener('click', () =>
-    copyText(lastCheckLines, copyChecksButton),
-  );
-  generateTestButton.addEventListener('click', () =>
-    copyText(buildFullTest(), generateTestButton),
-  );
+  setupCopyCommands();
+  generateTestButton.addEventListener('click', () => {
+    void copyText(buildFullTest(), generateTestButton);
+  });
   reportBugButton.addEventListener('click', openBugReport);
   licensesToggle.addEventListener('click', openLicensesDialog);
   licensesClose.addEventListener('click', () => licensesDialog.close());
   setupDialogLightDismiss(licensesDialog);
   licensesDialog.addEventListener('close', () => {
     licensesToggle.setAttribute('aria-expanded', 'false');
+    dialogStatus.textContent = '';
   });
 
   for (const input of Object.values(optionInputs)) {
@@ -353,6 +363,7 @@ async function start(): Promise<void> {
 
   document.addEventListener('keydown', (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      if (licensesDialog.open) return;
       event.preventDefault();
       runNow();
       return;
@@ -421,9 +432,11 @@ function setupToolbarKeyboard(): void {
     if (visible.length === 0) return;
     const current =
       active && visible.includes(active) ? active : visible[0];
+    const rtl = getComputedStyle(toolbar).direction === 'rtl';
+    const forward = event.key === 'ArrowRight' ? !rtl : event.key === 'ArrowLeft' ? rtl : null;
     let index = visible.indexOf(current);
-    if (event.key === 'ArrowRight') index = (index + 1) % visible.length;
-    else if (event.key === 'ArrowLeft')
+    if (forward === true) index = (index + 1) % visible.length;
+    else if (forward === false)
       index = (index - 1 + visible.length) % visible.length;
     else if (event.key === 'Home') index = 0;
     else if (event.key === 'End') index = visible.length - 1;
@@ -453,8 +466,18 @@ function setStorage(key: string, value: string): void {
   } catch {}
 }
 
+function removeStorage(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {}
+}
+
 function loadThemeChoice(): ThemeChoice {
   const stored = getStorage(STORAGE_THEME);
+  if (stored === 'system') {
+    removeStorage(STORAGE_THEME);
+    return 'system';
+  }
   if (THEME_CHOICES.includes(stored as ThemeChoice)) {
     return stored as ThemeChoice;
   }
@@ -494,7 +517,14 @@ function applyTheme(choice: ThemeChoice): void {
   themeSelect.value = choice;
   updateSystemThemeLabel();
   updateColorSchemeMeta(choice, effective);
-  document.documentElement.dataset.theme = effective;
+  if (choice === 'system') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = effective;
+}
+
+function persistThemeChoice(choice: ThemeChoice): void {
+  if (choice === 'system') removeStorage(STORAGE_THEME);
+  else setStorage(STORAGE_THEME, choice);
+  applyTheme(choice);
 }
 
 function syncSystemTheme(): void {
@@ -508,8 +538,7 @@ function setupTheme(): void {
     const choice = THEME_CHOICES.includes(themeSelect.value as ThemeChoice)
       ? (themeSelect.value as ThemeChoice)
       : 'system';
-    setStorage(STORAGE_THEME, choice);
-    applyTheme(choice);
+    persistThemeChoice(choice);
   });
   systemDarkTheme.addEventListener('change', syncSystemTheme);
   window.setInterval(syncSystemTheme, 60_000);
@@ -1171,6 +1200,7 @@ function setEntryActive(index: number): void {
 }
 
 function onEntryKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === 'Escape') {
     if (!entryMenuOpen) return;
     event.preventDefault();
@@ -1224,12 +1254,19 @@ function toggleExamplesPanel(): void {
   else openExamplesPanel();
 }
 
+function syncExamplesOverlayInert(): void {
+  const overlay = narrowExamplesQuery.matches;
+  const open = examplesPanel.classList.contains('is-open');
+  editorStackElement.inert = overlay && open;
+}
+
 function openExamplesPanel(): void {
   examplesPanel.classList.add('is-open');
   void loadExamples();
   examplesPanel.setAttribute('aria-hidden', 'false');
   examplesPanel.removeAttribute('inert');
   examplesToggle.setAttribute('aria-expanded', 'true');
+  syncExamplesOverlayInert();
   renderExamples();
   examplesFilter.focus();
 }
@@ -1237,11 +1274,12 @@ function openExamplesPanel(): void {
 function closeExamplesPanel(restoreFocus: boolean): void {
   if (!examplesPanel.classList.contains('is-open')) return;
   const focusWasInside = examplesPanel.contains(document.activeElement);
+  if (restoreFocus || focusWasInside) examplesToggle.focus();
   examplesPanel.classList.remove('is-open');
   examplesPanel.setAttribute('aria-hidden', 'true');
   examplesPanel.setAttribute('inert', '');
   examplesToggle.setAttribute('aria-expanded', 'false');
-  if (restoreFocus || focusWasInside) examplesToggle.focus();
+  syncExamplesOverlayInert();
 }
 
 function renderExamples(): void {
@@ -1251,6 +1289,7 @@ function renderExamples(): void {
   const builtins = BUILTIN_EXAMPLES.filter(matches);
   const tests = testExamples.filter(matches);
 
+  exampleTruncationObserver.disconnect();
   examplesBuiltin.replaceChildren(
     ...builtins.map((example) => createExampleItem(example)),
   );
@@ -1302,11 +1341,15 @@ function onExampleListKeydown(event: KeyboardEvent): void {
 
 function createExampleItem(example: ExampleEntry): HTMLLIElement {
   const item = document.createElement('li');
-  const button = element('button', 'example-item', example.name);
+  const button = element('button', 'example-item');
   button.type = 'button';
   button.tabIndex = -1;
-  button.title = example.run ? `; RUN: ${example.run}` : example.name;
+  button.title = example.run
+    ? `${example.name}\n; RUN: ${example.run}`
+    : example.name;
+  button.append(element('span', 'example-item-label', example.name));
   button.addEventListener('click', () => loadExample(example));
+  exampleTruncationObserver.observe(button);
   item.append(button);
   return item;
 }
@@ -1435,6 +1478,8 @@ function setRunning(running: boolean): void {
 
 function stopRun(): void {
   if (!busy) return;
+  outputRenderToken += 1;
+  const outputFocus = captureOutputFocus();
   window.clearTimeout(scheduled);
   scheduled = undefined;
   activeId++;
@@ -1455,6 +1500,7 @@ function stopRun(): void {
   otherOutput.replaceChildren(
     element('p', 'empty', 'Execution stopped.'),
   );
+  restoreOutputFocus(outputFocus);
   setStatus('stopped', 'warn');
 }
 
@@ -1469,11 +1515,16 @@ function destroyWorker(): void {
 }
 
 let lastStatusAnnouncement = '';
+let lastDialogAnnouncement = '';
 
 function announceStatus(text: string): void {
   statusLive.textContent =
     text === lastStatusAnnouncement ? `${text}\u00A0` : text;
   lastStatusAnnouncement = statusLive.textContent;
+  if (!licensesDialog.open) return;
+  dialogStatus.textContent =
+    text === lastDialogAnnouncement ? `${text}\u00A0` : text;
+  lastDialogAnnouncement = dialogStatus.textContent;
 }
 
 function setStatus(
@@ -1489,6 +1540,8 @@ function setStatus(
 }
 
 function renderEmpty(): void {
+  outputRenderToken += 1;
+  const outputFocus = captureOutputFocus();
   traceRowsByLine.clear();
   printRowsByLine.clear();
   outputMeta.textContent = '';
@@ -1500,6 +1553,7 @@ function renderEmpty(): void {
   otherOutput.replaceChildren(
     element('p', 'empty', 'Edit the IR or press Run. Diagnostics and trace appear here.'),
   );
+  restoreOutputFocus(outputFocus);
 }
 
 function recordCrash(message: string): void {
@@ -1511,6 +1565,8 @@ function recordCrash(message: string): void {
 }
 
 function renderFatal(message: string): void {
+  outputRenderToken += 1;
+  const outputFocus = captureOutputFocus();
   traceRowsByLine.clear();
   printRowsByLine.clear();
   recordCrash(message);
@@ -1529,6 +1585,7 @@ function renderFatal(message: string): void {
   printOutput.replaceChildren(element('p', 'empty', 'No program output.'));
   otherOutput.replaceChildren(box);
   outputMeta.textContent = '';
+  restoreOutputFocus(outputFocus);
 }
 
 function shellQuote(value: string): string {
@@ -1734,6 +1791,7 @@ function setCheckLines(text: string): void {
   lastCheckLines = text;
   copyChecksButton.disabled = text.length === 0;
   generateTestButton.disabled = text.length === 0;
+  checkLinesSource.textContent = text;
 }
 
 function stripTestDirectives(ir: string): string {
@@ -1773,6 +1831,56 @@ function announceCopyStatus(message: string): void {
   }, 1200);
 }
 
+interface CommandEventLike extends Event {
+  readonly command: string;
+  readonly source: Element | null;
+}
+
+function copyTargetText(target: HTMLElement): string {
+  if (target.matches('input, textarea')) {
+    return (target as HTMLInputElement | HTMLTextAreaElement).value.trim();
+  }
+  return target.innerText.trim();
+}
+
+function feedbackTarget(source: HTMLButtonElement): HTMLButtonElement {
+  return source === runCommandElement ? copyRunButton : source;
+}
+
+function setupCopyCommands(): void {
+  if ('CommandEvent' in window) {
+    document.addEventListener(
+      'command' as keyof DocumentEventMap,
+      (event) => {
+        const { command, source } = event as unknown as CommandEventLike;
+        if (command !== '--copy') return;
+        const target = event.target;
+        if (!(source instanceof HTMLButtonElement)) return;
+        if (!(target instanceof HTMLElement)) return;
+        if (source.disabled) return;
+        const text = copyTargetText(target);
+        if (!text) return;
+        void copyText(text, feedbackTarget(source));
+      },
+      true,
+    );
+    return;
+  }
+
+  document.addEventListener('click', (event) => {
+    const source = (event.target as Element | null)?.closest<HTMLButtonElement>(
+      'button[command="--copy"]',
+    );
+    if (!source || source.disabled) return;
+    const id = source.getAttribute('commandfor');
+    const target = id ? document.getElementById(id) : null;
+    if (!target) return;
+    const text = copyTargetText(target);
+    if (!text) return;
+    void copyText(text, feedbackTarget(source));
+  });
+}
+
 async function copyText(text: string, button: HTMLButtonElement): Promise<void> {
   if (!text) return;
   let copied = false;
@@ -1783,14 +1891,30 @@ async function copyText(text: string, button: HTMLButtonElement): Promise<void> 
     copied = fallbackCopy(text);
   }
   announceCopyStatus(copied ? 'Copied to clipboard' : 'Copy failed');
-  const original =
+  const originalText =
     button.dataset.copyLabel ?? (button.textContent ?? 'copy').trim();
-  button.dataset.copyLabel = original;
-  button.textContent = copied ? 'copied' : 'copy failed';
+  const storedAriaLabel = button.dataset.copyAriaLabel;
+  const originalAriaLabel =
+    storedAriaLabel !== undefined
+      ? storedAriaLabel || null
+      : button.getAttribute('aria-label');
+  button.dataset.copyLabel = originalText;
+  button.dataset.copyAriaLabel = originalAriaLabel ?? '';
+  const feedback = copied ? 'copied' : 'copy failed';
+  const accessibleFeedback = copied ? 'Copied' : 'Copy failed';
+  button.setAttribute(
+    'aria-label',
+    `${accessibleFeedback}: ${originalAriaLabel ?? originalText}`,
+  );
+  button.textContent = feedback;
   const previous = copyFeedbackTimers.get(button);
   if (previous !== undefined) window.clearTimeout(previous);
   const timer = window.setTimeout(() => {
-    button.textContent = original;
+    button.textContent = originalText;
+    if (originalAriaLabel !== null)
+      button.setAttribute('aria-label', originalAriaLabel);
+    else button.removeAttribute('aria-label');
+    button.removeAttribute('data-copy-aria-label');
     copyFeedbackTimers.delete(button);
   }, 1200);
   copyFeedbackTimers.set(button, timer);
@@ -1816,6 +1940,8 @@ function fallbackCopy(text: string): boolean {
 }
 
 function renderResult(result: RunResult, runOptions: RunOptions): void {
+  const token = ++outputRenderToken;
+  const outputFocus = captureOutputFocus();
   traceRowsByLine.clear();
   printRowsByLine.clear();
   lastRunIR = activeRunIR || editor.getValue();
@@ -1843,8 +1969,13 @@ function renderResult(result: RunResult, runOptions: RunOptions): void {
   );
 
   const root = element('div', 'result');
+  let traceDone = Promise.resolve();
 
-  if (result.trace.length > 0) root.append(renderTrace(result.trace));
+  if (result.trace.length > 0) {
+    const trace = renderTrace(result.trace, token);
+    root.append(trace.element);
+    traceDone = trace.done;
+  }
 
   if (result.diagnostics.length > 0) {
     const list = element('div', 'diagnostics');
@@ -1858,11 +1989,67 @@ function renderResult(result: RunResult, runOptions: RunOptions): void {
     root.append(element('p', 'empty', 'No interpreter output.'));
   }
 
-  renderProgramOutput(result);
+  const printDone = renderProgramOutput(result, token);
   otherOutput.replaceChildren(root);
+  void Promise.all([traceDone, printDone]).then(() => {
+    if (token === outputRenderToken) restoreOutputFocus(outputFocus);
+  });
 }
 
-function renderProgramOutput(result: RunResult): void {
+function yieldToMain(): Promise<void> {
+  const scheduler = (
+    globalThis as {
+      scheduler?: { yield?: () => Promise<void> };
+    }
+  ).scheduler;
+  if (scheduler?.yield) return scheduler.yield();
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function appendInChunks<T>(
+  container: HTMLElement,
+  items: T[],
+  create: (item: T) => Node,
+  token: number,
+  onDone: () => void,
+): Promise<void> {
+  const chunkSize = 250;
+  let index = 0;
+  while (index < items.length) {
+    if (token !== outputRenderToken) return;
+    const fragment = document.createDocumentFragment();
+    const end = Math.min(items.length, index + chunkSize);
+    for (; index < end; index += 1) fragment.append(create(items[index]));
+    container.append(fragment);
+    if (index < items.length) await yieldToMain();
+  }
+  if (token !== outputRenderToken) return;
+  onDone();
+}
+
+function createPrintLine(entry: TraceEntry): HTMLElement {
+  const line = element('button', 'print-line', entry.text || ' ');
+  line.type = 'button';
+  line.tabIndex = -1;
+  if (entry.line > 0) {
+    line.dataset.line = String(entry.line);
+    line.title = `Jump to line ${entry.line}`;
+    line.addEventListener('click', () => {
+      activatePrintRow(line);
+      revealOutputLine(entry.line);
+    });
+  } else {
+    line.disabled = true;
+  }
+  if (entry.line > 0 && !printRowsByLine.has(entry.line))
+    printRowsByLine.set(entry.line, line);
+  return line;
+}
+
+function renderProgramOutput(
+  result: RunResult,
+  token: number,
+): Promise<void> {
   printRowsByLine.clear();
   const entries = result.trace.filter((entry) => entry.kind === 'stdout');
   if (entries.length === 0) {
@@ -1871,29 +2058,14 @@ function renderProgramOutput(result: RunResult): void {
         ? element('pre', 'output-text', result.stdout)
         : element('p', 'empty', 'No program output.'),
     );
-    return;
+    return Promise.resolve();
   }
 
   const lines = element('div', 'print-lines');
-  for (const entry of entries) {
-    const line = element('button', 'print-line', entry.text || ' ');
-    line.type = 'button';
-    if (entry.line > 0) {
-      line.dataset.line = String(entry.line);
-      line.title = `Jump to line ${entry.line}`;
-      line.addEventListener('click', () => {
-        activatePrintRow(line);
-        revealOutputLine(entry.line);
-      });
-    } else {
-      line.disabled = true;
-    }
-    if (entry.line > 0 && !printRowsByLine.has(entry.line))
-      printRowsByLine.set(entry.line, line);
-    lines.append(line);
-  }
   printOutput.replaceChildren(lines);
-  setupPrintRoving(lines);
+  return appendInChunks(lines, entries, createPrintLine, token, () =>
+    setupPrintRoving(lines),
+  );
 }
 
 function setupPrintRoving(container: HTMLElement): void {
@@ -1958,66 +2130,80 @@ function activatePrintRow(row: HTMLElement): void {
   setPrintTabStop(row);
 }
 
-function renderTrace(entries: TraceEntry[]): HTMLElement {
+function renderTrace(
+  entries: TraceEntry[],
+  token: number,
+): { element: HTMLElement; done: Promise<void> } {
   traceRowsByLine.clear();
   const trace = element('div', 'trace');
   trace.setAttribute('role', 'group');
   trace.setAttribute('aria-label', 'Verbose trace');
-  for (const entry of entries) {
-    if (entry.kind === 'stdout') continue;
-    const row = element('div', `trace-row trace-${entry.kind ?? 'instruction'}`);
-    row.dataset.line = String(entry.line);
-    if (entry.targetLine) row.dataset.targetLine = String(entry.targetLine);
+  const traceEntries = entries.filter((entry) => entry.kind !== 'stdout');
+  const done = appendInChunks(
+    trace,
+    traceEntries,
+    createTraceRow,
+    token,
+    () => setupTraceRoving(trace),
+  );
+  return { element: trace, done };
+}
 
-    const text = element('button', 'trace-line');
-    text.type = 'button';
-    const arrow = entry.text.indexOf(' => ');
-    if (arrow >= 0) {
-      text.append(highlightLlvm(entry.text.slice(0, arrow)));
-      text.append(document.createTextNode(' => '));
-      text.append(document.createTextNode(entry.text.slice(arrow + 4)));
-    } else {
-      text.append(highlightLlvm(entry.text || ' '));
-    }
-    if (entry.line > 0) {
-      text.title = `Jump to line ${entry.line}`;
-      text.addEventListener('click', () => {
-        activateTraceRow(row);
-        revealOutputLine(entry.line);
-      });
-    } else {
-      text.disabled = true;
-    }
-    row.append(text);
+function createTraceRow(entry: TraceEntry): HTMLElement {
+  const row = element('div', `trace-row trace-${entry.kind ?? 'instruction'}`);
+  row.dataset.line = String(entry.line);
+  if (entry.targetLine) row.dataset.targetLine = String(entry.targetLine);
 
-    if (entry.targetLine && entry.targetLine > 0) {
-      const target = element(
-        'button',
-        'trace-target',
-        entry.kind === 'branch' ? 'label' : 'function',
-      ) as HTMLButtonElement;
-      target.type = 'button';
-      target.title = `Jump to ${
-        entry.kind === 'branch' ? 'label' : 'function'
-      } ${entry.targetName ?? ''} on line ${entry.targetLine}`;
-      target.addEventListener('click', () => {
-        activateTraceRow(row);
-        revealOutputLine(entry.targetLine ?? 1);
-      });
-      row.append(target);
-    }
-    if (entry.line > 0 && !traceRowsByLine.has(entry.line))
-      traceRowsByLine.set(entry.line, row);
-    if (
-      entry.targetLine &&
-      entry.targetLine > 0 &&
-      !traceRowsByLine.has(entry.targetLine)
-    )
-      traceRowsByLine.set(entry.targetLine, row);
-    trace.append(row);
+  const text = element('button', 'trace-line');
+  text.type = 'button';
+  text.tabIndex = -1;
+  const arrow = entry.text.indexOf(' => ');
+  if (arrow >= 0) {
+    text.append(highlightLlvm(entry.text.slice(0, arrow)));
+    text.append(document.createTextNode(' => '));
+    text.append(document.createTextNode(entry.text.slice(arrow + 4)));
+  } else {
+    text.append(highlightLlvm(entry.text || ' '));
   }
-  setupTraceRoving(trace);
-  return trace;
+  if (entry.line > 0) {
+    text.title = `Jump to line ${entry.line}`;
+    text.addEventListener('click', () => {
+      activateTraceRow(row);
+      revealOutputLine(entry.line);
+    });
+  } else {
+    text.disabled = true;
+  }
+  row.append(text);
+
+  if (entry.targetLine && entry.targetLine > 0) {
+    const target = element(
+      'button',
+      'trace-target',
+      entry.kind === 'branch' ? 'label' : 'function',
+    ) as HTMLButtonElement;
+    target.type = 'button';
+    target.tabIndex = -1;
+    const targetKind = entry.kind === 'branch' ? 'label' : 'function';
+    target.title = `Jump to ${targetKind} ${
+      entry.targetName ?? ''
+    } on line ${entry.targetLine}`;
+    target.setAttribute('aria-label', target.title);
+    target.addEventListener('click', () => {
+      activateTraceRow(row);
+      revealOutputLine(entry.targetLine ?? 1);
+    });
+    row.append(target);
+  }
+  if (entry.line > 0 && !traceRowsByLine.has(entry.line))
+    traceRowsByLine.set(entry.line, row);
+  if (
+    entry.targetLine &&
+    entry.targetLine > 0 &&
+    !traceRowsByLine.has(entry.targetLine)
+  )
+    traceRowsByLine.set(entry.targetLine, row);
+  return row;
 }
 
 function setupTraceRoving(container: HTMLElement): void {
@@ -2243,6 +2429,74 @@ function findPrintRow(line: number): HTMLElement | null {
   return printRowsByLine.get(line) ?? null;
 }
 
+interface OutputFocus {
+  kind: 'trace' | 'print';
+  line: number;
+  targetLine?: number;
+}
+
+function captureOutputFocus(): OutputFocus | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return null;
+  const printRow = active.closest<HTMLElement>('.print-line');
+  if (printRow && printOutput.contains(printRow)) {
+    const line = Number(printRow.dataset.line);
+    return Number.isInteger(line) && line > 0
+      ? { kind: 'print', line }
+      : null;
+  }
+  const target = active.closest<HTMLElement>('.trace-target');
+  const lineElement = active.closest<HTMLElement>('.trace-line');
+  const row = (target ?? lineElement)?.closest<HTMLElement>('.trace-row');
+  if (!row || !otherOutput.contains(row)) return null;
+  const line = Number(row.dataset.line);
+  const targetLine = Number(row.dataset.targetLine);
+  if (target && Number.isInteger(targetLine) && targetLine > 0) {
+    return {
+      kind: 'trace',
+      line: Number.isInteger(line) && line > 0 ? line : targetLine,
+      targetLine,
+    };
+  }
+  return Number.isInteger(line) && line > 0 ? { kind: 'trace', line } : null;
+}
+
+function restoreOutputFocus(focus: OutputFocus | null): void {
+  if (!focus) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== document.documentElement)
+    return;
+  if (focus.kind === 'print') {
+    const row = findPrintRow(focus.line);
+    if (row) {
+      row.focus();
+      return;
+    }
+    document.getElementById('print-output-title')?.focus();
+    return;
+  }
+  if (focus.targetLine !== undefined) {
+    const target = otherOutput.querySelector<HTMLButtonElement>(
+      `.trace-row[data-target-line="${focus.targetLine}"] .trace-target`,
+    );
+    if (target) {
+      target.focus();
+      return;
+    }
+  }
+  const row = findTraceRow(focus.line);
+  if (row) {
+    const line = row.querySelector<HTMLButtonElement>(
+      '.trace-line:not(:disabled)',
+    );
+    if (line) {
+      line.focus();
+      return;
+    }
+  }
+  document.getElementById('other-output-title')?.focus();
+}
+
 function clearActiveOutput(): void {
   for (const active of otherOutput.querySelectorAll('.trace-row.is-active'))
     active.classList.remove('is-active');
@@ -2290,7 +2544,9 @@ function renderDiagnostic(diagnostic: Diagnostic): HTMLElement {
   const button = element('button', 'diagnostic-main') as HTMLButtonElement;
   button.type = 'button';
   const header = element('span', 'diagnostic-header');
+  const severity = diagnostic.severity === 'warning' ? 'warning' : 'error';
   header.append(
+    element('span', `diagnostic-severity diagnostic-severity-${severity}`, severity),
     element('span', 'diagnostic-phase', diagnostic.phase),
     element(
       'span',
@@ -2312,6 +2568,7 @@ function renderDiagnostic(diagnostic: Diagnostic): HTMLElement {
 
   if (diagnostic.frames && diagnostic.frames.length > 0) {
     const frames = element('ol', 'stack');
+    frames.setAttribute('role', 'list');
     for (const frame of diagnostic.frames) {
       const item = element('li', 'stack-frame');
       if (frame.line) {
@@ -2411,7 +2668,14 @@ function renderLicenseCatalog(catalog: LicenseCatalog): void {
     );
     const details = document.createElement('details');
     const summary = element('summary', '', `View ${component.license} license text`);
-    details.append(summary, element('pre', 'license-text', component.text));
+    const licenseText = element('pre', 'license-text', component.text);
+    licenseText.tabIndex = 0;
+    licenseText.setAttribute('role', 'region');
+    licenseText.setAttribute(
+      'aria-label',
+      `${component.title} license text`,
+    );
+    details.append(summary, licenseText);
     section.append(details);
     const raw = document.createElement('a');
     raw.className = 'license-raw';
@@ -2464,13 +2728,20 @@ function renderLicenseCatalog(catalog: LicenseCatalog): void {
 
   for (const group of catalog.frontend.licenseGroups) {
     const details = document.createElement('details');
+    const licenseText = element('pre', 'license-text', group.text);
+    licenseText.tabIndex = 0;
+    licenseText.setAttribute('role', 'region');
+    licenseText.setAttribute(
+      'aria-label',
+      `${group.license} license text for ${group.packages.length} packages`,
+    );
     details.append(
       element(
         'summary',
         '',
         `${group.license} license text (${group.packages.length} packages)`,
       ),
-      element('pre', 'license-text', group.text),
+      licenseText,
     );
     frontend.append(details);
   }

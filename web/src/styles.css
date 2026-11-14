@@ -244,8 +244,23 @@ textarea {
   color: inherit;
 }
 
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+li {
+  text-wrap: pretty;
+}
+
 button {
   cursor: pointer;
+}
+
+button:not(:disabled):active {
+  filter: brightness(0.92);
 }
 
 :where(a, button, input, select, textarea, summary):focus-visible {
@@ -377,6 +392,8 @@ button {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 14px 16px 24px;
 }
 
@@ -426,6 +443,8 @@ button {
   margin: 8px 0 0;
   padding: 10px;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--panel-2);
@@ -433,6 +452,11 @@ button {
   font: 0.6875rem/1.45 var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.license-text:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .license-raw {
@@ -549,7 +573,7 @@ button {
   border-radius: 5px;
   background: var(--panel-2);
   color: var(--text);
-  font-size: 0.75rem;
+  font-size: max(1rem, 1em);
 }
 
 .theme-picker select:focus-visible {
@@ -567,6 +591,30 @@ button {
   border-bottom: 1px solid var(--border);
   background: var(--panel-2);
   flex-wrap: wrap;
+}
+
+.toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.toolbar-command {
+  flex: 1 1 320px;
+}
+
+.toolbar-separator {
+  flex: 0 0 auto;
+  inline-size: 0;
+  block-size: 1.5rem;
+  border-inline-start: 1px solid var(--border-strong);
+}
+
+@media (max-width: 48rem) {
+  .toolbar-separator {
+    opacity: 0;
+  }
 }
 
 .run-command-wrap {
@@ -638,7 +686,12 @@ button {
 .report-button.is-crash {
   color: var(--error);
   border-color: var(--error);
-  animation: report-pulse 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .report-button.is-crash {
+    animation: report-pulse 1.1s ease-in-out 3;
+  }
 }
 
 @keyframes report-pulse {
@@ -648,12 +701,6 @@ button {
   }
   50% {
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--error) 35%, transparent);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .report-button.is-crash {
-    animation: none;
   }
 }
 
@@ -784,6 +831,8 @@ button:disabled {
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .params[hidden] {
@@ -965,6 +1014,8 @@ button:disabled {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
   max-height: 200px;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .combo-option {
@@ -996,7 +1047,7 @@ button:disabled {
   content: 'current';
   font-family: var(--font-ui);
   font-size: 0.625rem;
-  opacity: 0.75;
+  font-weight: 600;
 }
 
 .combo-empty {
@@ -1016,7 +1067,7 @@ button:disabled {
   border-radius: 5px;
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 0.75rem;
+  font-size: max(1rem, 1em);
 }
 
 .params-grid textarea {
@@ -1261,6 +1312,7 @@ button:disabled {
   gap: 6px;
   padding: 5px 8px;
   overflow-x: auto;
+  overscroll-behavior: contain;
   border-bottom: 1px solid var(--border-strong);
   background: var(--panel-2);
 }
@@ -1366,13 +1418,15 @@ button:disabled {
   background: var(--panel-2);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 0.75rem;
+  font-size: max(1rem, 1em);
 }
 
 .examples-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .examples-group-title {
@@ -1415,7 +1469,35 @@ button:disabled {
 @media (hover: hover) {
   .example-item:hover {
     background: color-mix(in srgb, var(--accent) 14%, transparent);
-    color: var(--accent);
+    color: var(--text);
+  }
+}
+
+.example-item:focus-visible {
+  outline-offset: -2px;
+}
+
+.example-item-label {
+  display: inline;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .example-item.is-truncated:is(:hover, :focus-visible) {
+    text-overflow: clip;
+  }
+
+  .example-item.is-truncated:is(:hover, :focus-visible) > .example-item-label {
+    display: inline-block;
+    margin-inline-start: 100%;
+    translate: calc(1px - 100%);
+    transition:
+      margin-inline-start 2s ease-in,
+      translate 2s ease-in;
+  }
+
+  .example-item.is-truncated:is(:hover, :focus-visible):dir(rtl)
+    > .example-item-label {
+    translate: calc(100% - 1px);
   }
 }
 
@@ -1529,7 +1611,7 @@ button:disabled {
 }
 
 .editor-host .cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionDetail {
-  color: color-mix(in srgb, var(--on-accent) 70%, transparent);
+  color: var(--on-accent);
 }
 
 .splitter {
@@ -1559,7 +1641,7 @@ button:disabled {
 }
 
 .splitter:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-accent);
   outline-offset: -2px;
 }
 
@@ -1579,6 +1661,7 @@ button:disabled {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .output-section {
@@ -1612,7 +1695,14 @@ button:disabled {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 10px 14px 18px;
+}
+
+.output-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .output-resizer {
@@ -1642,7 +1732,7 @@ button:disabled {
 }
 
 .output-resizer:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-accent);
   outline-offset: -2px;
 }
 
@@ -1911,6 +2001,22 @@ button:disabled {
   gap: 8px;
 }
 
+.diagnostic-severity {
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--error);
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.diagnostic-severity-warning {
+  color: var(--warn);
+}
+
 .diagnostic-phase {
   color: var(--muted);
   font-family: var(--font-mono);
@@ -1987,15 +2093,31 @@ button:disabled {
   .pane-action,
   .theme-picker select,
   .combo-toggle,
+  .combo-option,
   .license-link,
   .text-link,
-  .topbar-actions .text-link {
+  .topbar-actions .text-link,
+  .doc-link,
+  .langref-link,
+  .license-raw,
+  .licenses-section summary,
+  .trace-line,
+  .trace-target,
+  .print-line,
+  .diagnostic-main {
     min-height: 2.75rem;
   }
 
   .number-button,
-  .combo-toggle {
+  .combo-toggle,
+  .trace-target {
     min-width: 2.75rem;
+  }
+
+  .stack-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
   }
 
   .params-grid input[type='text'],
@@ -2009,6 +2131,12 @@ button:disabled {
   .example-item,
   .check {
     min-height: 2.75rem;
+  }
+
+  .example-item {
+    white-space: normal;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
 
   .copy-button {

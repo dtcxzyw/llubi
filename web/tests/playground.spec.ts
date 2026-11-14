@@ -155,6 +155,9 @@ test('reports parse errors without running the program', async ({ page }) => {
   await expect(page.locator('#output')).toContainText('parse');
   await expect(page.locator('#output details')).toHaveCount(0);
   await expect(page.locator('.diagnostic-detail-text')).toBeVisible();
+  await expect(page.locator('.diagnostic-severity').first()).toHaveText(
+    'error',
+  );
   await expect(page.locator('.cm-error-line')).toHaveCount(1);
 });
 
@@ -552,6 +555,9 @@ done:
   await page.keyboard.press('ArrowDown');
   await expect(page.locator('.trace-line').nth(1)).toBeFocused();
   await expect(page.locator('.trace-target')).toHaveAttribute('tabindex', '0');
+  await expect(page.locator('.trace-target')).toHaveAccessibleName(
+    /^Jump to label done on line \d+$/,
+  );
   await page.keyboard.press('ArrowRight');
   await expect(page.locator('.trace-target')).toBeFocused();
   await page.keyboard.press('ArrowLeft');
@@ -613,6 +619,9 @@ test('copies the RUN line and generated check lines', async ({
   );
   await page.locator('#copy-run').click();
   await expect(page.locator('#copy-status')).toHaveText('Copied to clipboard');
+  await expect(page.locator('#copy-run')).toHaveAccessibleName(
+    'Copied: Copy test command',
+  );
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
     await command.textContent(),
   );
@@ -728,8 +737,12 @@ test('restores the copy label after feedback', async ({ page, context }) => {
   await expect(copyButton).toHaveText('copy');
   await page.locator('#run-command').click();
   await expect(copyButton).toHaveText('copied');
+  await expect(copyButton).toHaveAccessibleName(
+    'Copied: Copy test command',
+  );
   await page.locator('#run-command').click();
   await expect(copyButton).toHaveText('copy', { timeout: 5000 });
+  await expect(copyButton).toHaveAccessibleName('Copy test command');
 });
 
 test('defers the generated example catalog until the drawer opens', async ({
@@ -1055,24 +1068,38 @@ test('follows the system appearance until a theme is chosen', async ({
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto('./');
   await expect(page.locator('#status')).toHaveClass(/status-ok/);
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', /.*/);
   await expect(page.locator('#theme-select')).toHaveValue('system');
   await expect(
     page.locator('#theme-select option[value="system"]'),
   ).toHaveText('System (Dark)');
+  expect(
+    await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
+    ),
+  ).toBe('#0d1117');
 
   await page.emulateMedia({ colorScheme: 'light' });
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   await expect(
     page.locator('#theme-select option[value="system"]'),
   ).toHaveText('System (Light)');
+  expect(
+    await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
+    ),
+  ).toBe('#f5f7fb');
   await page.reload();
   await expect(page.locator('#status')).toHaveClass(/status-ok/);
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', /.*/);
   await expect(page.locator('#theme-select')).toHaveValue('system');
   await expect(
     page.locator('#theme-select option[value="system"]'),
   ).toHaveText('System (Light)');
+  expect(
+    await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
+    ),
+  ).toBe('#f5f7fb');
 });
 
 test('polls the system appearance every minute', async ({ page }) => {
@@ -1108,7 +1135,7 @@ test('polls the system appearance every minute', async ({ page }) => {
   await page.goto('./');
   await page.clock.fastForward(1000);
   await expect(page.locator('#status')).toHaveClass(/status-ok/);
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', /.*/);
   await expect(
     page.locator('#theme-select option[value="system"]'),
   ).toHaveText('System (Light)');
@@ -1118,9 +1145,10 @@ test('polls the system appearance every minute', async ({ page }) => {
       true,
     ),
   );
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(
+    page.locator('#theme-select option[value="system"]'),
+  ).toHaveText('System (Light)');
   await page.clock.fastForward(60_000);
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(
     page.locator('#theme-select option[value="system"]'),
   ).toHaveText('System (Dark)');
@@ -1183,9 +1211,21 @@ test('applies and persists explicit and accessible themes', async ({
   });
 
   await select.selectOption('system');
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', /.*/);
+  expect(
+    await page.evaluate(() => localStorage.getItem('llubi.theme')),
+  ).toBeNull();
+  expect(
+    await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
+    ),
+  ).toBe('#f5f7fb');
   await page.emulateMedia({ colorScheme: 'dark' });
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  expect(
+    await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
+    ),
+  ).toBe('#0d1117');
 });
 
 test('starts when local storage is unavailable', async ({ page }) => {
@@ -1233,4 +1273,53 @@ test('ignores corrupted stored options', async ({ page }) => {
   await expect(page.locator('#opt-deterministic')).not.toBeChecked();
   await expect(page.locator('#opt-undef')).toHaveValue('nondet');
   await expect(page.locator('#opt-nan')).toHaveValue('nondet');
+});
+
+test('does not choose an entry function while an IME composition is active', async ({
+  page,
+}) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Parameters' }).click();
+
+  const input = page.locator('#opt-entry');
+  await input.click();
+  await expect(page.locator('#entry-menu')).toBeVisible();
+  await input.fill('ma');
+  await page.evaluate(() => {
+    document.getElementById('opt-entry')!.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect(page.locator('#entry-menu')).toBeVisible();
+  await expect(input).toHaveValue('ma');
+
+  await page.evaluate(() => {
+    document.getElementById('opt-entry')!.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect(page.locator('#entry-menu')).toBeHidden();
+  await expect(input).toHaveValue('main');
+});
+
+test('restores focus to the output after a rerun', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  const line = page.locator('.trace-line').nth(1);
+  await line.focus();
+  await expect(line).toBeFocused();
+
+  await page.keyboard.press('Control+Enter');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(page.locator('.trace-line').nth(1)).toBeFocused();
 });
