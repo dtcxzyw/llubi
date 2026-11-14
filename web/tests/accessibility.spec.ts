@@ -271,3 +271,341 @@ test('uses target-sized standalone links in the header and parameter help', asyn
     expect(box?.height ?? 0).toBeGreaterThanOrEqual(24);
   }
 });
+
+test('associates every parameter label with its control', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+
+  for (const id of [
+    'theme-select',
+    'opt-argv0',
+    'opt-argv',
+    'opt-undef',
+    'opt-nan',
+    'opt-deterministic',
+    'opt-fuse',
+    'opt-verify',
+  ]) {
+    const label = page.locator(`label[for="${id}"]`);
+    await expect(label).toHaveCount(1);
+    expect(
+      await label.evaluate((element) => (element as HTMLLabelElement).control?.id),
+    ).toBe(id);
+  }
+});
+
+test('exposes the main panes as headings', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(
+    page.getByRole('heading', { level: 2, name: 'LLVM IR' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('heading', { level: 2, name: 'Output' }),
+  ).toBeVisible();
+});
+
+test('keeps the parameter tooltip visible while it is hovered', async ({
+  page,
+}) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Parameters' }).click();
+
+  const help = page
+    .locator('.param-help')
+    .filter({ hasText: 'Max memory (MiB)' });
+  const tooltip = page.locator('#param-tooltip');
+  await help.hover();
+  await expect(tooltip).toBeVisible();
+
+  const box = await tooltip.boundingBox();
+  if (!box) throw new Error('tooltip has no box');
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.waitForTimeout(300);
+  await expect(tooltip).toBeVisible();
+
+  await page.mouse.move(0, 0);
+  await expect(tooltip).toBeHidden();
+});
+
+test('dismisses a hover tooltip when focus moves elsewhere', async ({
+  page,
+}) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Parameters' }).click();
+
+  const tooltip = page.locator('#param-tooltip');
+  await page
+    .locator('.param-help')
+    .filter({ hasText: 'Max steps' })
+    .hover();
+  await expect(tooltip).toBeVisible();
+  await page
+    .locator('.number-button[data-target="opt-max-mem"][data-direction="-1"]')
+    .focus();
+  await expect(tooltip).toBeHidden();
+});
+
+test('light-dismisses the licenses dialog from the backdrop', async ({
+  page,
+}) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Licenses' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Third-party licenses' });
+  await expect(dialog).toBeVisible();
+
+  await page.mouse.click(4, 4);
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Licenses' })).toBeFocused();
+});
+
+test('gives the execution toolbar one roving tab stop', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  const toolbar = page.getByRole('toolbar', { name: 'Execution controls' });
+  await expect(toolbar).toBeVisible();
+  const auto = toolbar.getByRole('button', { name: 'Auto' });
+  await auto.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(
+    toolbar.getByRole('button', { name: 'Manual' }),
+  ).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('#run-command')).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(
+    toolbar.getByRole('button', { name: 'Copy test command' }),
+  ).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(
+    toolbar.getByRole('button', { name: 'Parameters' }),
+  ).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(auto).toBeFocused();
+});
+
+test('keeps panes usable at 200% text on a narrow viewport', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '32px';
+  });
+
+  const metrics = await page.evaluate(() => {
+    const editor = document.querySelector('.editor-pane')!.getBoundingClientRect();
+    const output = document.querySelector('.output-pane')!.getBoundingClientRect();
+    const outputBody = document.querySelector('#output')!.getBoundingClientRect();
+    return {
+      editor: editor.height,
+      output: output.height,
+      outputBody: outputBody.height,
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    };
+  });
+  expect(metrics.editor).toBeGreaterThan(0);
+  expect(metrics.output).toBeGreaterThan(0);
+  expect(metrics.outputBody).toBeGreaterThan(0);
+  expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth + 1);
+
+  const headerItems = await page.evaluate(() =>
+    ['status', 'output-meta', 'copy-checks', 'generate-test', 'report-bug'].map(
+      (id) => {
+        const rect = document.getElementById(id)!.getBoundingClientRect();
+        return { id, left: rect.left, right: rect.right };
+      },
+    ),
+  );
+  for (const item of headerItems) {
+    expect(item.left, item.id).toBeGreaterThanOrEqual(0);
+    expect(item.right, item.id).toBeLessThanOrEqual(391);
+  }
+
+  const brand = await page.locator('.brand').boundingBox();
+  expect(brand?.x ?? -1).toBeGreaterThanOrEqual(0);
+  expect((brand?.x ?? 0) + (brand?.width ?? 0)).toBeLessThanOrEqual(391);
+
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  const params = await page.locator('#params').evaluate((element) => ({
+    scrollWidth: element.scrollWidth,
+    clientWidth: element.clientWidth,
+  }));
+  expect(params.scrollWidth).toBeLessThanOrEqual(params.clientWidth + 1);
+
+  const maxMemory = page.locator('#opt-max-mem');
+  await maxMemory.focus();
+  const tooltip = page.locator('#param-tooltip');
+  await expect(tooltip).toBeVisible();
+  const overlap = await page.evaluate(() => {
+    const a = document
+      .getElementById('opt-max-mem')!
+      .getBoundingClientRect();
+    const b = document.getElementById('param-tooltip')!.getBoundingClientRect();
+    return !(
+      b.right <= a.left ||
+      b.left >= a.right ||
+      b.bottom <= a.top ||
+      b.top >= a.bottom
+    );
+  });
+  expect(overlap).toBe(false);
+  const tooltipBox = await tooltip.boundingBox();
+  expect((tooltipBox?.y ?? 0) + (tooltipBox?.height ?? 0)).toBeLessThanOrEqual(
+    845,
+  );
+});
+
+test('keeps output visible at 200% text on a short viewport', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '32px';
+  });
+  await page.getByRole('button', { name: 'Parameters' }).click();
+
+  const metrics = await page.evaluate(() => ({
+    output: document.querySelector('#output')!.getBoundingClientRect().height,
+    editor: document.querySelector('.editor-body')!.getBoundingClientRect()
+      .height,
+  }));
+  expect(metrics.output).toBeGreaterThan(0);
+  expect(metrics.editor).toBeGreaterThan(0);
+});
+
+test('enlarges primary controls on touch screens', async ({ browser }) => {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+
+  for (const locator of [
+    page.locator('#run'),
+    page.locator('#params-toggle'),
+    page.locator('#run-command'),
+    page.getByRole('button', { name: 'Parameters' }),
+  ]) {
+    const box = await locator.boundingBox();
+    expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+  }
+  await context.close();
+});
+
+test('announces only settled run states', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  const live = page.locator('#status-live');
+  await expect(live).toHaveText(/returned 0/);
+
+  await page.getByRole('button', { name: 'Manual' }).click();
+  await page.locator('.cm-content').click();
+  await page.keyboard.type('; status');
+  await expect(page.locator('#status')).toHaveText('modified');
+  await expect(live).toHaveText(/returned 0/);
+});
+
+test('keeps license content reachable at 200% text on a narrow screen', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 320, height: 480 },
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '32px';
+  });
+  await page.getByRole('button', { name: 'Licenses' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Third-party licenses' });
+  await expect(dialog).toBeVisible();
+
+  const geometry = await page.evaluate(() => {
+    const dialog = document.querySelector('#licenses-dialog')!;
+    const body = document.querySelector<HTMLElement>('#licenses-body')!;
+    const close = document.querySelector<HTMLElement>('#licenses-close')!;
+    const dialogRect = dialog.getBoundingClientRect();
+    const closeRect = close.getBoundingClientRect();
+    body.scrollTop = body.scrollHeight;
+    const last = body.lastElementChild?.getBoundingClientRect();
+    return {
+      dialogBottom: dialogRect.bottom,
+      dialogRight: dialogRect.right,
+      closeRight: closeRect.right,
+      closeBottom: closeRect.bottom,
+      bodyBottom: body.getBoundingClientRect().bottom,
+      lastBottom: last?.bottom ?? 0,
+      bodyClientHeight: body.clientHeight,
+      bodyScrollHeight: body.scrollHeight,
+    };
+  });
+  expect(geometry.closeRight).toBeLessThanOrEqual(geometry.dialogRight + 1);
+  expect(geometry.closeBottom).toBeLessThanOrEqual(geometry.dialogBottom + 1);
+  expect(geometry.bodyBottom).toBeLessThanOrEqual(geometry.dialogBottom + 1);
+  expect(geometry.bodyScrollHeight).toBeGreaterThan(geometry.bodyClientHeight);
+  expect(geometry.lastBottom).toBeLessThanOrEqual(geometry.dialogBottom + 1);
+  await context.close();
+});
+
+test('keeps the examples drawer inside a short viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.locator('#examples-toggle').click();
+  await expect(page.locator('#examples-panel')).toHaveClass(/is-open/);
+
+  const metrics = await page.evaluate(() => {
+    const panel = document
+      .querySelector('#examples-panel')!
+      .getBoundingClientRect();
+    const body = document.querySelector('.examples-body')!;
+    return {
+      panelBottom: panel.bottom,
+      viewport: window.innerHeight,
+      bodyScrollHeight: body.scrollHeight,
+      bodyClientHeight: body.clientHeight,
+      documentScrollHeight: document.documentElement.scrollHeight,
+    };
+  });
+  expect(metrics.panelBottom).toBeLessThanOrEqual(metrics.viewport + 1);
+  expect(metrics.documentScrollHeight).toBeLessThanOrEqual(
+    metrics.viewport + 1,
+  );
+  expect(metrics.bodyScrollHeight).toBeGreaterThan(metrics.bodyClientHeight);
+});
+
+test('keeps toggles and the active option visible in forced colors', async ({
+  page,
+}) => {
+  await page.emulateMedia({ forcedColors: 'active' });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+
+  const selectedMode = page.locator('#mode-auto');
+  expect(
+    await selectedMode.evaluate((element) => getComputedStyle(element).outlineStyle),
+  ).toBe('solid');
+
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  await page.locator('#opt-entry').focus();
+  const activeOption = page.locator('#entry-menu [aria-selected="true"]');
+  await expect(activeOption).toHaveCount(1);
+  expect(
+    await activeOption.evaluate(
+      (element) => getComputedStyle(element).outlineStyle,
+    ),
+  ).toBe('solid');
+});

@@ -34,6 +34,7 @@ const stopButton = byId<HTMLButtonElement>('stop');
 const modeAuto = byId<HTMLButtonElement>('mode-auto');
 const modeManual = byId<HTMLButtonElement>('mode-manual');
 const statusElement = byId<HTMLElement>('status');
+const statusLive = byId<HTMLElement>('status-live');
 const paramsToggle = byId<HTMLButtonElement>('params-toggle');
 const paramsPanel = byId<HTMLElement>('params');
 const langRefBar = byId<HTMLElement>('langref');
@@ -64,7 +65,8 @@ const printOutput = byId<HTMLElement>('print-output');
 const otherOutput = byId<HTMLElement>('other-output');
 const outputResizer = byId<HTMLElement>('output-resizer');
 const outputMeta = byId<HTMLElement>('output-meta');
-const runCommandElement = byId<HTMLElement>('run-command');
+const runCommandElement = byId<HTMLButtonElement>('run-command');
+const runCommandText = byId<HTMLElement>('run-command-text');
 const copyRunButton = byId<HTMLButtonElement>('copy-run');
 const copyChecksButton = byId<HTMLButtonElement>('copy-checks');
 const generateTestButton = byId<HTMLButtonElement>('generate-test');
@@ -191,7 +193,14 @@ let examplesLoaded = false;
 let examplesLoading = false;
 const copyFeedbackTimers = new WeakMap<HTMLButtonElement, number>();
 let copyStatusTimer: number | undefined;
+let lastCopyStatus = '';
 let suppressOutputSync = false;
+let refreshToolbarTabStop: () => void = () => {};
+let runCommandOverflowObserver: ResizeObserver | null = null;
+let pendingIRStorage: number | undefined;
+let pendingIRValue = '';
+const traceRowsByLine = new Map<number, HTMLElement>();
+const printRowsByLine = new Map<number, HTMLElement>();
 
 const BUILTIN_EXAMPLES: ExampleEntry[] = [
   { name: 'Hello world', ir: HELLO_IR },
@@ -229,12 +238,14 @@ async function start(): Promise<void> {
     editor.view.focus();
   });
 
+  setupToolbarKeyboard();
+  runCommandOverflowObserver = new ResizeObserver(updateRunCommandOverflow);
+  runCommandOverflowObserver.observe(runCommandElement);
   setupSplitter(splitElement, splitter, editorPane);
   setupOutputSplitter(outputElement, outputResizer, printOutput.parentElement!);
   applyOptionsToForm(options);
   applyRunMode(autoRun);
-  updateEditorMeta(initialIR);
-  updateEntryFunctions(initialIR);
+  updateEditorMeta();
   onEditorLineSelected(1);
   renderEmpty();
   updateRunCommand(options, null);
@@ -302,11 +313,6 @@ async function start(): Promise<void> {
   runCommandElement.addEventListener('click', () =>
     copyText(runCommandElement.textContent ?? '', copyRunButton),
   );
-  runCommandElement.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    copyText(runCommandElement.textContent ?? '', copyRunButton);
-  });
   copyChecksButton.addEventListener('click', () =>
     copyText(lastCheckLines, copyChecksButton),
   );
@@ -316,12 +322,9 @@ async function start(): Promise<void> {
   reportBugButton.addEventListener('click', openBugReport);
   licensesToggle.addEventListener('click', openLicensesDialog);
   licensesClose.addEventListener('click', () => licensesDialog.close());
-  licensesDialog.addEventListener('click', (event) => {
-    if (event.target === licensesDialog) licensesDialog.close();
-  });
+  setupDialogLightDismiss(licensesDialog);
   licensesDialog.addEventListener('close', () => {
     licensesToggle.setAttribute('aria-expanded', 'false');
-    licensesToggle.focus();
   });
 
   for (const input of Object.values(optionInputs)) {
@@ -355,6 +358,10 @@ async function start(): Promise<void> {
       return;
     }
   });
+  window.addEventListener('pagehide', flushIRStorage);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flushIRStorage();
+  });
 }
 
 function setParamsOpen(open: boolean): void {
@@ -376,6 +383,54 @@ function applyRunMode(auto: boolean): void {
   modeAuto.setAttribute('aria-pressed', String(auto));
   modeManual.setAttribute('aria-pressed', String(!auto));
   runButton.hidden = auto;
+  refreshToolbarTabStop();
+}
+
+function setupToolbarKeyboard(): void {
+  const toolbar = document.querySelector<HTMLElement>('.toolbar');
+  if (!toolbar) return;
+  const buttons = [...toolbar.querySelectorAll<HTMLButtonElement>('button')];
+  if ('focusGroup' in HTMLElement.prototype) return;
+  for (const button of buttons) button.tabIndex = -1;
+  let active: HTMLButtonElement | null = null;
+  const visibleButtons = () => buttons.filter((button) => !button.hidden);
+  const activate = (button: HTMLButtonElement | null) => {
+    const visible = visibleButtons();
+    if (visible.length === 0) return;
+    const next = button && visible.includes(button) ? button : visible[0];
+    for (const item of visible) item.tabIndex = item === next ? 0 : -1;
+    active = next;
+  };
+  refreshToolbarTabStop = () => activate(active);
+  activate(visibleButtons()[0] ?? null);
+  toolbar.addEventListener('focusin', (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
+      'button',
+    );
+    if (button && buttons.includes(button)) activate(button);
+  });
+  toolbar.addEventListener('keydown', (event) => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    )
+      return;
+    const visible = visibleButtons();
+    if (visible.length === 0) return;
+    const current =
+      active && visible.includes(active) ? active : visible[0];
+    let index = visible.indexOf(current);
+    if (event.key === 'ArrowRight') index = (index + 1) % visible.length;
+    else if (event.key === 'ArrowLeft')
+      index = (index - 1 + visible.length) % visible.length;
+    else if (event.key === 'Home') index = 0;
+    else if (event.key === 'End') index = visible.length - 1;
+    event.preventDefault();
+    activate(visible[index]);
+    visible[index].focus();
+  });
 }
 
 function byId<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -421,11 +476,24 @@ function updateSystemThemeLabel(): void {
   themeSelect.title = `Theme; System follows the OS light or dark appearance (currently ${effective}).`;
 }
 
+function updateColorSchemeMeta(choice: ThemeChoice, effective: string): void {
+  const scheme =
+    choice === 'system'
+      ? 'light dark'
+      : effective === 'light'
+        ? 'light'
+        : 'dark';
+  document
+    .querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+    ?.setAttribute('content', scheme);
+}
+
 function applyTheme(choice: ThemeChoice): void {
   const effective = choice === 'system' ? systemTheme() : choice;
   themeChoice = choice;
   themeSelect.value = choice;
   updateSystemThemeLabel();
+  updateColorSchemeMeta(choice, effective);
   document.documentElement.dataset.theme = effective;
 }
 
@@ -448,9 +516,22 @@ function setupTheme(): void {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) syncSystemTheme();
   });
+  window.addEventListener('storage', (event) => {
+    if (event.key !== STORAGE_THEME) return;
+    const choice = THEME_CHOICES.includes(event.newValue as ThemeChoice)
+      ? (event.newValue as ThemeChoice)
+      : 'system';
+    applyTheme(choice);
+  });
 }
 
 let parameterTooltipHideTimer: number | undefined;
+let parameterTooltipAnchor: HTMLElement | null = null;
+let parameterTooltipControl: HTMLElement | null = null;
+let lastPointerX = -1;
+let lastPointerY = -1;
+let focusPointerX = -1;
+let focusPointerY = -1;
 
 function cancelParameterTooltipHide(): void {
   window.clearTimeout(parameterTooltipHideTimer);
@@ -459,6 +540,8 @@ function cancelParameterTooltipHide(): void {
 
 function hideParameterTooltip(): void {
   cancelParameterTooltipHide();
+  parameterTooltipAnchor = null;
+  parameterTooltipControl = null;
   paramTooltip.hidden = true;
 }
 
@@ -470,31 +553,71 @@ function scheduleParameterTooltipHide(control: HTMLElement): void {
   }, 150);
 }
 
-function placeParameterTooltip(anchor: HTMLElement): void {
-  const rect = anchor.getBoundingClientRect();
-  const box = paramTooltip.getBoundingClientRect();
+function placeParameterTooltip(
+  anchor: HTMLElement,
+  control: HTMLElement,
+): void {
+  const anchorRect = anchor.getBoundingClientRect();
+  const controlRect = control.getBoundingClientRect();
+  const fieldLeft = Math.min(anchorRect.left, controlRect.left);
+  const fieldRight = Math.max(anchorRect.right, controlRect.right);
+  const fieldTop = Math.min(anchorRect.top, controlRect.top);
+  const fieldBottom = Math.max(anchorRect.bottom, controlRect.bottom);
   const gutter = 8;
+  const spaceAbove = fieldTop - gutter - 6;
+  const spaceBelow = window.innerHeight - gutter - fieldBottom - 6;
+  const placeBelow = spaceBelow >= spaceAbove;
+  const available = Math.max(
+    24,
+    Math.min(
+      placeBelow ? spaceBelow : spaceAbove,
+      window.innerHeight - 2 * gutter,
+    ),
+  );
+  paramTooltip.style.maxHeight = `${Math.floor(available)}px`;
+  const box = paramTooltip.getBoundingClientRect();
   const maxLeft = Math.max(gutter, window.innerWidth - box.width - gutter);
   const left = Math.min(
     maxLeft,
-    Math.max(gutter, rect.left + rect.width / 2 - box.width / 2),
+    Math.max(gutter, (fieldLeft + fieldRight) / 2 - box.width / 2),
   );
-  let top = rect.top - box.height - 6;
-  if (top < gutter) top = rect.bottom + 6;
-  top = Math.min(
+  const top = Math.min(
     window.innerHeight - box.height - gutter,
-    Math.max(gutter, top),
+    Math.max(
+      gutter,
+      placeBelow ? fieldBottom + 6 : fieldTop - box.height - 6,
+    ),
   );
   paramTooltip.style.left = `${Math.round(left)}px`;
   paramTooltip.style.top = `${Math.round(top)}px`;
 }
 
-function showParameterTooltip(anchor: HTMLElement, text: string): void {
+function showParameterTooltip(
+  anchor: HTMLElement,
+  control: HTMLElement,
+  text: string,
+): void {
   if (paramsPanel.hidden) return;
   cancelParameterTooltipHide();
+  parameterTooltipAnchor = anchor;
+  parameterTooltipControl = control;
   paramTooltip.textContent = text;
   paramTooltip.hidden = false;
-  placeParameterTooltip(anchor);
+  placeParameterTooltip(anchor, control);
+  paramTooltip.scrollTop = 0;
+}
+
+function isPointInsideElement(
+  element: HTMLElement,
+  point: { clientX: number; clientY: number },
+): boolean {
+  const rect = element.getBoundingClientRect();
+  return (
+    point.clientX >= rect.left &&
+    point.clientX <= rect.right &&
+    point.clientY >= rect.top &&
+    point.clientY <= rect.bottom
+  );
 }
 
 function setupParameterHelp(): void {
@@ -522,18 +645,156 @@ function setupParameterHelp(): void {
       describedBy ? `${describedBy} ${description.id}` : description.id,
     );
 
-    help.addEventListener('pointerenter', () => showParameterTooltip(help, text));
+    help.addEventListener('pointerenter', (event) => {
+      if (control === entryInput && entryMenuOpen) return;
+      if (
+        !paramTooltip.hidden &&
+        isPointInsideElement(paramTooltip, event)
+      )
+        return;
+      if (event.clientX === focusPointerX && event.clientY === focusPointerY)
+        return;
+      showParameterTooltip(help, control, text);
+    });
     help.addEventListener('pointerleave', () =>
       scheduleParameterTooltipHide(control),
     );
-    control.addEventListener('focus', () => showParameterTooltip(help, text));
-    control.addEventListener('blur', hideParameterTooltip);
-    control.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') hideParameterTooltip();
+    control.addEventListener('focus', () => {
+      focusPointerX = lastPointerX;
+      focusPointerY = lastPointerY;
+      showParameterTooltip(help, control, text);
     });
+    control.addEventListener('blur', hideParameterTooltip);
   });
 
-  paramsPanel.addEventListener('scroll', hideParameterTooltip);
+  document.addEventListener('focusin', (event) => {
+    if (paramTooltip.hidden) return;
+    const target = event.target as Node;
+    if (
+      (parameterTooltipControl && target === parameterTooltipControl) ||
+      (parameterTooltipAnchor && parameterTooltipAnchor.contains(target))
+    )
+      return;
+    hideParameterTooltip();
+  });
+  document.addEventListener('pointermove', (event) => {
+    lastPointerX = event.clientX;
+    lastPointerY = event.clientY;
+    if (
+      Math.abs(lastPointerX - focusPointerX) > 1 ||
+      Math.abs(lastPointerY - focusPointerY) > 1
+    ) {
+      focusPointerX = -1;
+      focusPointerY = -1;
+    }
+    if (paramTooltip.hidden) return;
+    if (
+      parameterTooltipControl &&
+      document.activeElement === parameterTooltipControl
+    )
+      return;
+    if (
+      isPointInsideElement(paramTooltip, event) ||
+      (parameterTooltipAnchor &&
+        isPointInsideElement(parameterTooltipAnchor, event))
+    ) {
+      cancelParameterTooltipHide();
+      return;
+    }
+    scheduleParameterTooltipHide(parameterTooltipControl ?? paramsPanel);
+  });
+  const repositionParameterTooltip = (): void => {
+    if (
+      paramTooltip.hidden ||
+      !parameterTooltipAnchor ||
+      !parameterTooltipControl
+    )
+      return;
+    cancelParameterTooltipHide();
+    placeParameterTooltip(
+      parameterTooltipAnchor,
+      parameterTooltipControl,
+    );
+  };
+  document.addEventListener('scroll', repositionParameterTooltip, true);
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (
+        paramTooltip.hidden ||
+        paramTooltip.scrollHeight <= paramTooltip.clientHeight ||
+        (event.key !== 'PageDown' && event.key !== 'PageUp')
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      paramTooltip.scrollTop +=
+        event.key === 'PageDown'
+          ? paramTooltip.clientHeight
+          : -paramTooltip.clientHeight;
+    },
+    true,
+  );
+  document.addEventListener(
+    'wheel',
+    (event) => {
+      if (
+        paramTooltip.hidden ||
+        paramTooltip.scrollHeight <= paramTooltip.clientHeight ||
+        !isPointInsideElement(paramTooltip, event)
+      )
+        return;
+      event.preventDefault();
+      paramTooltip.scrollTop += event.deltaY;
+    },
+    { passive: false },
+  );
+  let tooltipTouchY: number | null = null;
+  document.addEventListener(
+    'touchstart',
+    (event) => {
+      const touch = event.touches[0];
+      if (
+        paramTooltip.hidden ||
+        !touch ||
+        !isPointInsideElement(paramTooltip, touch)
+      )
+        return;
+      tooltipTouchY = touch.clientY;
+    },
+    { passive: true },
+  );
+  document.addEventListener(
+    'touchmove',
+    (event) => {
+      const touch = event.touches[0];
+      if (
+        paramTooltip.hidden ||
+        tooltipTouchY === null ||
+        !touch ||
+        paramTooltip.scrollHeight <= paramTooltip.clientHeight
+      )
+        return;
+      event.preventDefault();
+      paramTooltip.scrollTop += tooltipTouchY - touch.clientY;
+      tooltipTouchY = touch.clientY;
+    },
+    { passive: false },
+  );
+  document.addEventListener(
+    'touchend',
+    () => {
+      tooltipTouchY = null;
+    },
+    { passive: true },
+  );
+  document.addEventListener(
+    'touchcancel',
+    () => {
+      tooltipTouchY = null;
+    },
+    { passive: true },
+  );
   window.addEventListener('resize', hideParameterTooltip);
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || paramTooltip.hidden) return;
@@ -543,12 +804,90 @@ function setupParameterHelp(): void {
   });
 }
 
+function sanitizeOptions(value: unknown): RunOptions {
+  const stored =
+    value && typeof value === 'object'
+      ? (value as Record<string, unknown>)
+      : ({} as Record<string, unknown>);
+  const storedString = (key: keyof RunOptions, fallback: string): string =>
+    typeof stored[key] === 'string' ? (stored[key] as string) : fallback;
+  const storedNumber = (
+    key: keyof RunOptions,
+    min: number,
+    max: number,
+    fallback: number,
+  ): number => {
+    const candidate = stored[key];
+    if (typeof candidate !== 'number' || !Number.isFinite(candidate))
+      return fallback;
+    return Math.min(max, Math.max(min, Math.trunc(candidate)));
+  };
+  const storedBoolean = (key: keyof RunOptions, fallback: boolean): boolean =>
+    typeof stored[key] === 'boolean' ? (stored[key] as boolean) : fallback;
+  const argv = Array.isArray(stored.argv)
+    ? stored.argv.filter((item): item is string => typeof item === 'string')
+    : DEFAULT_OPTIONS.argv;
+  const undefBehavior: RunOptions['undefBehavior'] =
+    stored.undefBehavior === 'zero' ? 'zero' : DEFAULT_OPTIONS.undefBehavior;
+  const nanBehaviors: RunOptions['nanBehavior'][] = [
+    'nondet',
+    'preferred',
+    'quieting',
+    'unchanged',
+    'target-specific',
+  ];
+  const nanBehavior = nanBehaviors.includes(
+    stored.nanBehavior as RunOptions['nanBehavior'],
+  )
+    ? (stored.nanBehavior as RunOptions['nanBehavior'])
+    : DEFAULT_OPTIONS.nanBehavior;
+  return {
+    entryFunction: storedString(
+      'entryFunction',
+      DEFAULT_OPTIONS.entryFunction,
+    ),
+    fakeArgv0: storedString('fakeArgv0', DEFAULT_OPTIONS.fakeArgv0),
+    argv,
+    maxMemMiB: storedNumber(
+      'maxMemMiB',
+      1,
+      2047,
+      DEFAULT_OPTIONS.maxMemMiB,
+    ),
+    maxSteps: storedNumber(
+      'maxSteps',
+      0,
+      MAX_U32,
+      DEFAULT_OPTIONS.maxSteps,
+    ),
+    maxStackDepth: storedNumber(
+      'maxStackDepth',
+      0,
+      MAX_U32,
+      DEFAULT_OPTIONS.maxStackDepth,
+    ),
+    vscale: storedNumber('vscale', 1, MAX_U32, DEFAULT_OPTIONS.vscale),
+    seed: storedNumber('seed', 0, MAX_U32, DEFAULT_OPTIONS.seed),
+    deterministic: storedBoolean(
+      'deterministic',
+      DEFAULT_OPTIONS.deterministic,
+    ),
+    fuseFMulAdd: storedBoolean('fuseFMulAdd', DEFAULT_OPTIONS.fuseFMulAdd),
+    disableVerify: storedBoolean(
+      'disableVerify',
+      DEFAULT_OPTIONS.disableVerify,
+    ),
+    verbose: true,
+    undefBehavior,
+    nanBehavior,
+  };
+}
+
 function loadOptions(): RunOptions {
   const stored = getStorage(STORAGE_OPTIONS);
   if (!stored) return { ...DEFAULT_OPTIONS };
   try {
-    const parsed = JSON.parse(stored) as Partial<RunOptions>;
-    return { ...DEFAULT_OPTIONS, ...parsed, verbose: true };
+    return sanitizeOptions(JSON.parse(stored));
   } catch {
     return { ...DEFAULT_OPTIONS };
   }
@@ -722,9 +1061,8 @@ function onOptionsChanged(): void {
 }
 
 function onEditorChange(value: string): void {
-  setStorage(STORAGE_IR, value);
-  updateEditorMeta(value);
-  updateEntryFunctions(value);
+  scheduleIRStorage(value);
+  updateEditorMeta();
   inputVersion += 1;
   setCheckLines('');
   queueMicrotask(() => editor.clearDiagnostics());
@@ -732,9 +1070,24 @@ function onEditorChange(value: string): void {
   else setStatus('modified', 'dirty');
 }
 
-function updateEditorMeta(value: string): void {
-  const lines = value.length === 0 ? 1 : value.split('\n').length;
-  editorMeta.textContent = `${lines} lines`;
+function updateEditorMeta(): void {
+  editorMeta.textContent = `${editor.view.state.doc.lines} lines`;
+}
+
+function scheduleIRStorage(value: string): void {
+  pendingIRValue = value;
+  window.clearTimeout(pendingIRStorage);
+  pendingIRStorage = window.setTimeout(() => {
+    pendingIRStorage = undefined;
+    setStorage(STORAGE_IR, pendingIRValue);
+  }, 250);
+}
+
+function flushIRStorage(): void {
+  if (pendingIRStorage === undefined) return;
+  window.clearTimeout(pendingIRStorage);
+  pendingIRStorage = undefined;
+  setStorage(STORAGE_IR, pendingIRValue);
 }
 
 function extractDefinedFunctions(ir: string): string[] {
@@ -752,6 +1105,8 @@ function updateEntryFunctions(ir: string): void {
 }
 
 function openEntryMenu(filter: string): void {
+  updateEntryFunctions(editor.getValue());
+  hideParameterTooltip();
   entryMenuOpen = true;
   entryInput.setAttribute('aria-expanded', 'true');
   entryMenu.hidden = false;
@@ -817,6 +1172,7 @@ function setEntryActive(index: number): void {
 
 function onEntryKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
+    if (!entryMenuOpen) return;
     event.preventDefault();
     event.stopPropagation();
     closeEntryMenu();
@@ -880,11 +1236,12 @@ function openExamplesPanel(): void {
 
 function closeExamplesPanel(restoreFocus: boolean): void {
   if (!examplesPanel.classList.contains('is-open')) return;
+  const focusWasInside = examplesPanel.contains(document.activeElement);
   examplesPanel.classList.remove('is-open');
   examplesPanel.setAttribute('aria-hidden', 'true');
   examplesPanel.setAttribute('inert', '');
   examplesToggle.setAttribute('aria-expanded', 'false');
-  if (restoreFocus) examplesToggle.focus();
+  if (restoreFocus || focusWasInside) examplesToggle.focus();
 }
 
 function renderExamples(): void {
@@ -1073,6 +1430,7 @@ function handleWorkerMessage(message: WorkerResponse): void {
 function setRunning(running: boolean): void {
   if (!running && document.activeElement === stopButton) editor.view.focus();
   stopButton.hidden = !running;
+  refreshToolbarTabStop();
 }
 
 function stopRun(): void {
@@ -1091,6 +1449,8 @@ function stopRun(): void {
   lastRunCrash = null;
   updateReportButton();
   outputMeta.textContent = '';
+  traceRowsByLine.clear();
+  printRowsByLine.clear();
   printOutput.replaceChildren(element('p', 'empty', 'No program output.'));
   otherOutput.replaceChildren(
     element('p', 'empty', 'Execution stopped.'),
@@ -1108,12 +1468,29 @@ function destroyWorker(): void {
   worker = null;
 }
 
-function setStatus(text: string, kind: 'idle' | 'running' | 'ok' | 'warn' | 'error' | 'dirty'): void {
+let lastStatusAnnouncement = '';
+
+function announceStatus(text: string): void {
+  statusLive.textContent =
+    text === lastStatusAnnouncement ? `${text}\u00A0` : text;
+  lastStatusAnnouncement = statusLive.textContent;
+}
+
+function setStatus(
+  text: string,
+  kind: 'idle' | 'running' | 'ok' | 'warn' | 'error' | 'dirty',
+): void {
+  const className = `status status-${kind}`;
+  if (statusElement.textContent === text && statusElement.className === className)
+    return;
   statusElement.textContent = text;
-  statusElement.className = `status status-${kind}`;
+  statusElement.className = className;
+  if (kind !== 'running' && kind !== 'dirty') announceStatus(text);
 }
 
 function renderEmpty(): void {
+  traceRowsByLine.clear();
+  printRowsByLine.clear();
   outputMeta.textContent = '';
   setCheckLines('');
   updateReportButton();
@@ -1134,6 +1511,8 @@ function recordCrash(message: string): void {
 }
 
 function renderFatal(message: string): void {
+  traceRowsByLine.clear();
+  printRowsByLine.clear();
   recordCrash(message);
   editor.clearDiagnostics();
   setCheckLines('');
@@ -1201,8 +1580,15 @@ function updateRunCommand(
   result: RunResult | null,
 ): void {
   const command = buildRunCommand(runOptions, result);
-  runCommandElement.textContent = command;
-  runCommandElement.title = command;
+  runCommandText.textContent = command;
+  updateRunCommandOverflow();
+}
+
+function updateRunCommandOverflow(): void {
+  runCommandElement.classList.toggle(
+    'is-truncated',
+    runCommandElement.scrollWidth > runCommandElement.clientWidth,
+  );
 }
 
 function buildOutputLines(
@@ -1376,6 +1762,17 @@ function buildFullTest(): string {
   return `${header}\n${run}\n\n${ir}\n\n${lastCheckLines}\n`;
 }
 
+function announceCopyStatus(message: string): void {
+  window.clearTimeout(copyStatusTimer);
+  const announced =
+    message === lastCopyStatus ? `${message}\u00A0` : message;
+  copyStatus.textContent = announced;
+  lastCopyStatus = announced;
+  copyStatusTimer = window.setTimeout(() => {
+    copyStatus.textContent = '';
+  }, 1200);
+}
+
 async function copyText(text: string, button: HTMLButtonElement): Promise<void> {
   if (!text) return;
   let copied = false;
@@ -1385,15 +1782,11 @@ async function copyText(text: string, button: HTMLButtonElement): Promise<void> 
   } catch {
     copied = fallbackCopy(text);
   }
-  if (!copied) return;
-  window.clearTimeout(copyStatusTimer);
-  copyStatus.textContent = 'Copied to clipboard';
-  copyStatusTimer = window.setTimeout(() => {
-    copyStatus.textContent = '';
-  }, 1200);
-  const original = button.dataset.copyLabel ?? (button.textContent ?? 'copy').trim();
+  announceCopyStatus(copied ? 'Copied to clipboard' : 'Copy failed');
+  const original =
+    button.dataset.copyLabel ?? (button.textContent ?? 'copy').trim();
   button.dataset.copyLabel = original;
-  button.textContent = 'copied';
+  button.textContent = copied ? 'copied' : 'copy failed';
   const previous = copyFeedbackTimers.get(button);
   if (previous !== undefined) window.clearTimeout(previous);
   const timer = window.setTimeout(() => {
@@ -1404,18 +1797,27 @@ async function copyText(text: string, button: HTMLButtonElement): Promise<void> 
 }
 
 function fallbackCopy(text: string): boolean {
+  const previous = document.activeElement;
   const area = document.createElement('textarea');
   area.value = text;
+  area.setAttribute('readonly', '');
   area.style.position = 'fixed';
+  area.style.insetBlockStart = '0';
   area.style.opacity = '0';
   document.body.append(area);
   area.select();
-  const copied = document.execCommand('copy');
-  area.remove();
-  return copied;
+  try {
+    return document.execCommand('copy');
+  } finally {
+    area.remove();
+    if (previous instanceof HTMLElement)
+      previous.focus({ preventScroll: true });
+  }
 }
 
 function renderResult(result: RunResult, runOptions: RunOptions): void {
+  traceRowsByLine.clear();
+  printRowsByLine.clear();
   lastRunIR = activeRunIR || editor.getValue();
   lastRunOptions = runOptions;
   lastRunResult = result;
@@ -1461,6 +1863,7 @@ function renderResult(result: RunResult, runOptions: RunOptions): void {
 }
 
 function renderProgramOutput(result: RunResult): void {
+  printRowsByLine.clear();
   const entries = result.trace.filter((entry) => entry.kind === 'stdout');
   if (entries.length === 0) {
     printOutput.replaceChildren(
@@ -1485,6 +1888,8 @@ function renderProgramOutput(result: RunResult): void {
     } else {
       line.disabled = true;
     }
+    if (entry.line > 0 && !printRowsByLine.has(entry.line))
+      printRowsByLine.set(entry.line, line);
     lines.append(line);
   }
   printOutput.replaceChildren(lines);
@@ -1554,6 +1959,7 @@ function activatePrintRow(row: HTMLElement): void {
 }
 
 function renderTrace(entries: TraceEntry[]): HTMLElement {
+  traceRowsByLine.clear();
   const trace = element('div', 'trace');
   trace.setAttribute('role', 'group');
   trace.setAttribute('aria-label', 'Verbose trace');
@@ -1600,6 +2006,14 @@ function renderTrace(entries: TraceEntry[]): HTMLElement {
       });
       row.append(target);
     }
+    if (entry.line > 0 && !traceRowsByLine.has(entry.line))
+      traceRowsByLine.set(entry.line, row);
+    if (
+      entry.targetLine &&
+      entry.targetLine > 0 &&
+      !traceRowsByLine.has(entry.targetLine)
+    )
+      traceRowsByLine.set(entry.targetLine, row);
     trace.append(row);
   }
   setupTraceRoving(trace);
@@ -1822,24 +2236,11 @@ function updateLangRefForLine(line: number): void {
 }
 
 function findTraceRow(line: number): HTMLElement | null {
-  const rows = otherOutput.querySelectorAll<HTMLElement>('.trace-row');
-  for (const row of rows) {
-    if (
-      Number(row.dataset.line) === line ||
-      Number(row.dataset.targetLine) === line
-    ) {
-      return row;
-    }
-  }
-  return null;
+  return traceRowsByLine.get(line) ?? null;
 }
 
 function findPrintRow(line: number): HTMLElement | null {
-  const rows = printOutput.querySelectorAll<HTMLElement>('.print-line');
-  for (const row of rows) {
-    if (Number(row.dataset.line) === line) return row;
-  }
-  return null;
+  return printRowsByLine.get(line) ?? null;
 }
 
 function clearActiveOutput(): void {
@@ -2139,12 +2540,35 @@ function openLicensesDialog(): void {
   if (licensesDialog.open) return;
   licensesToggle.setAttribute('aria-expanded', 'true');
   licensesDialog.showModal();
-  licensesClose.focus();
   if (licenseCatalog) renderLicenseCatalog(licenseCatalog);
   else {
     showLicenseMessage('Loading third-party licenses…');
     void loadLicenseCatalog();
   }
+}
+
+function setupDialogLightDismiss(dialog: HTMLDialogElement): void {
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  let pressedOutside = false;
+  const isOutside = (event: PointerEvent): boolean => {
+    const rect = dialog.getBoundingClientRect();
+    return (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    );
+  };
+  dialog.addEventListener('pointerdown', (event) => {
+    pressedOutside = isOutside(event);
+  });
+  dialog.addEventListener('pointercancel', () => {
+    pressedOutside = false;
+  });
+  dialog.addEventListener('pointerup', (event) => {
+    if (pressedOutside && isOutside(event)) dialog.close();
+    pressedOutside = false;
+  });
 }
 
 async function loadLangRefIndex(): Promise<LangRefIndex | null> {

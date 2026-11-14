@@ -3,7 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="text-scale" content="scale" />
     <meta
       name="description"
       content="Run LLVM IR in the browser with llubi, LLVM's UB-aware interpreter."
@@ -16,12 +17,19 @@
           const stored = localStorage.getItem('llubi.theme');
           if (choices.includes(stored)) choice = stored;
         } catch {}
-        document.documentElement.dataset.theme =
+        const effective =
           choice === 'system'
             ? matchMedia('(prefers-color-scheme: dark)').matches
               ? 'dark'
               : 'light'
             : choice;
+        document.documentElement.dataset.theme = effective;
+        document
+          .querySelector('meta[name="color-scheme"]')
+          ?.setAttribute(
+            'content',
+            choice === 'system' ? 'light dark' : effective === 'light' ? 'light' : 'dark',
+          );
       })();
     </script>
     <title>llubi playground</title>
@@ -36,7 +44,7 @@
         </h1>
         <div class="build-info" id="build-info">loading build info...</div>
         <div class="topbar-actions">
-          <label class="theme-picker">
+          <label class="theme-picker" for="theme-select">
             <span class="theme-label">Theme</span>
             <select
               id="theme-select"
@@ -72,7 +80,12 @@
         </div>
       </header>
 
-      <section class="toolbar" aria-label="Execution controls">
+      <section
+        class="toolbar"
+        role="toolbar"
+        aria-label="Execution controls"
+        focusgroup="toolbar wrap"
+      >
         <div
           class="mode-switch"
           role="group"
@@ -116,12 +129,14 @@
           class="run-command-wrap"
           title="Command for the current run, ready to paste into a lit test"
         >
-          <code
+          <button
             id="run-command"
             class="run-command"
-            tabindex="0"
-            aria-label="Test command; press Enter or Space to copy"
-          >; RUN: llubi --verbose &lt; %s 2&gt;&amp;1 | FileCheck %s</code>
+            type="button"
+            title="Copy test command"
+          ><span id="run-command-text"
+            >; RUN: llubi --verbose &lt; %s 2&gt;&amp;1 | FileCheck %s</span
+          ></button>
           <button id="copy-run" class="copy-button" type="button" aria-label="Copy test command">
             copy
           </button>
@@ -139,7 +154,7 @@
 
       <section id="params" class="params" hidden aria-label="llubi parameters">
         <div class="params-head">
-          <span class="params-title">llubi parameters</span>
+          <h2 class="params-title">llubi parameters</h2>
           <a
             class="doc-link"
             href="https://llvm.org/docs/CommandGuide/llubi.html"
@@ -169,7 +184,7 @@
                 spellcheck="false"
                 autocomplete="off"
                 placeholder="main"
-                title="Choose a defined function or type a name"
+                aria-describedby="entry-help"
               />
               <button
                 id="entry-toggle"
@@ -188,8 +203,11 @@
                 hidden
               ></ul>
             </div>
+            <span id="entry-help" class="sr-only"
+              >Choose a defined function or type a name.</span
+            >
           </div>
-          <label>
+          <label for="opt-argv0">
             <span
               class="param-help"
               title="Override the argv[0] value passed into the executing program."
@@ -197,7 +215,7 @@
             >
             <input id="opt-argv0" type="text" spellcheck="false" placeholder="llubi" />
           </label>
-          <label class="wide">
+          <label class="wide" for="opt-argv">
             <span
               class="param-help"
               title="The optional arguments passed to the program as command-line arguments. Enter one argument per line."
@@ -221,7 +239,7 @@
                 aria-label="Decrease Max memory (MiB)"
                 title="Decrease Max memory (MiB)"
               >−</button>
-              <input id="opt-max-mem" type="number" min="1" max="2047" step="any" />
+              <input id="opt-max-mem" type="number" min="1" max="2047" step="1" />
               <button
                 class="number-button"
                 type="button"
@@ -248,7 +266,7 @@
                 aria-label="Decrease Max steps"
                 title="Decrease Max steps"
               >−</button>
-              <input id="opt-max-steps" type="number" min="0" step="any" />
+              <input id="opt-max-steps" type="number" min="0" max="4294967295" step="1" />
               <button
                 class="number-button"
                 type="button"
@@ -275,7 +293,7 @@
                 aria-label="Decrease Max stack depth"
                 title="Decrease Max stack depth"
               >−</button>
-              <input id="opt-max-stack" type="number" min="0" step="any" />
+              <input id="opt-max-stack" type="number" min="0" max="4294967295" step="1" />
               <button
                 class="number-button"
                 type="button"
@@ -302,7 +320,7 @@
                 aria-label="Decrease vscale"
                 title="Decrease vscale"
               >−</button>
-              <input id="opt-vscale" type="number" min="1" step="any" />
+              <input id="opt-vscale" type="number" min="1" max="4294967295" step="1" />
               <button
                 class="number-button"
                 type="button"
@@ -329,7 +347,7 @@
                 aria-label="Decrease Random seed"
                 title="Decrease Random seed"
               >−</button>
-              <input id="opt-seed" type="number" min="0" step="any" />
+              <input id="opt-seed" type="number" min="0" max="4294967295" step="1" />
               <button
                 class="number-button"
                 type="button"
@@ -340,7 +358,7 @@
               >+</button>
             </div>
           </div>
-          <label>
+          <label for="opt-undef">
             <span
               class="param-help"
               title="Set the behavior for undefined values (e.g., a load from uninitialized memory or freezing a poison value). nondet: each load of an uninitialized byte yields a freshly random value (default). zero: all uses of an uninitialized byte yield zero."
@@ -351,7 +369,7 @@
               <option value="zero">zero</option>
             </select>
           </label>
-          <label>
+          <label for="opt-nan">
             <span class="field-label">
               <span
                 class="param-help"
@@ -376,7 +394,7 @@
               <option value="target-specific">target-specific</option>
             </select>
           </label>
-          <label class="check">
+          <label class="check" for="opt-deterministic">
             <input id="opt-deterministic" type="checkbox" />
             <span
               class="param-help"
@@ -384,7 +402,7 @@
               >Deterministic</span
             >
           </label>
-          <label class="check">
+          <label class="check" for="opt-fuse">
             <input id="opt-fuse" type="checkbox" />
             <span
               class="param-help"
@@ -392,7 +410,7 @@
               >Fuse fmuladd</span
             >
           </label>
-          <label class="check">
+          <label class="check" for="opt-verify">
             <input id="opt-verify" type="checkbox" />
             <span
               class="param-help"
@@ -411,7 +429,7 @@
         <section class="pane editor-pane" aria-label="LLVM IR editor">
           <div class="pane-header">
             <span class="pane-title-group">
-              <span>LLVM IR</span>
+              <h2 class="pane-title">LLVM IR</h2>
               <button
                 id="examples-toggle"
                 class="pane-action"
@@ -433,7 +451,7 @@
             inert
           >
             <div class="examples-head">
-              <span class="params-title">Examples</span>
+              <h2 class="params-title">Examples</h2>
               <button
                 id="examples-close"
                 class="copy-button"
@@ -443,34 +461,36 @@
                 close
               </button>
             </div>
-            <input
-              id="examples-filter"
-              class="examples-filter"
-              type="search"
-              aria-label="Filter examples"
-              placeholder="Filter examples"
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <div class="examples-body">
-              <div id="examples-builtin-title" class="examples-group-title">
-                Built-in examples
-              </div>
-              <ul
-                id="examples-builtin"
-                class="examples-list"
-                aria-labelledby="examples-builtin-title"
-              ></ul>
-              <div id="examples-tests-title" class="examples-group-title">
-                llubi tests
-              </div>
-              <ul
-                id="examples-tests"
-                class="examples-list"
-                aria-labelledby="examples-tests-title"
-              ></ul>
+            <search class="examples-search">
+              <input
+                id="examples-filter"
+                class="examples-filter"
+                type="search"
+                aria-label="Filter examples"
+                placeholder="Filter examples"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <div class="examples-body">
+                <h3 id="examples-builtin-title" class="examples-group-title">
+                  Built-in examples
+                </h3>
+                <ul
+                  id="examples-builtin"
+                  class="examples-list"
+                  aria-labelledby="examples-builtin-title"
+                ></ul>
+                <h3 id="examples-tests-title" class="examples-group-title">
+                  llubi tests
+                </h3>
+                <ul
+                  id="examples-tests"
+                  class="examples-list"
+                  aria-labelledby="examples-tests-title"
+                ></ul>
                 <p id="examples-empty" class="empty" hidden>No matching examples.</p>
               </div>
+            </search>
             </aside>
             <div class="editor-stack">
               <nav
@@ -503,9 +523,9 @@
         ></div>
         <section class="pane output-pane" aria-label="Execution output">
           <div class="pane-header">
-            <span>Output</span>
+            <h2 class="pane-title">Output</h2>
             <span class="pane-status">
-              <span id="status" class="status" role="status">starting...</span>
+              <span id="status" class="status">starting...</span>
               <span id="output-meta" class="pane-meta"></span>
               <button
                 id="copy-checks"
@@ -538,7 +558,7 @@
           </div>
           <div id="output" class="output-split">
             <section class="output-section print-section">
-              <div class="output-section-header">Program output</div>
+              <h3 class="output-section-header">Program output</h3>
               <div id="print-output" class="output-scroll"></div>
             </section>
             <div
@@ -552,7 +572,7 @@
               tabindex="0"
             ></div>
             <section class="output-section other-section">
-              <div class="output-section-header">Interpreter output</div>
+              <h3 class="output-section-header">Interpreter output</h3>
               <div id="other-output" class="output-scroll"></div>
             </section>
           </div>
@@ -560,10 +580,12 @@
       </main>
     </div>
     <div id="param-tooltip" class="param-tooltip" role="tooltip" hidden></div>
-    <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+    <span id="status-live" class="sr-only" role="status"></span>
+    <span id="copy-status" class="sr-only" role="status"></span>
     <dialog
       id="licenses-dialog"
       class="licenses-dialog"
+      closedby="any"
       aria-labelledby="licenses-title"
       aria-describedby="licenses-subtitle"
     >
@@ -579,6 +601,7 @@
           class="copy-button"
           type="button"
           aria-label="Close licenses"
+          autofocus
         >
           close
         </button>

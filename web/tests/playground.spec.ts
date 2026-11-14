@@ -620,6 +620,11 @@ test('copies the RUN line and generated check lines', async ({
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
     await command.textContent(),
   );
+  await command.focus();
+  await page.keyboard.press('Space');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    await command.textContent(),
+  );
 
   await expect(page.locator('#copy-checks')).toBeEnabled();
   await page.locator('#copy-checks').click();
@@ -1202,4 +1207,30 @@ test('starts when local storage is unavailable', async ({ page }) => {
   await expect(page.locator('#opt-max-mem')).toHaveValue('128');
   await page.locator('#theme-select').selectOption('dark');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+});
+
+test('ignores corrupted stored options', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'llubi.options',
+      JSON.stringify({
+        argv: 'not-an-array',
+        maxSteps: 'not-a-number',
+        maxMemMiB: 99999,
+        vscale: -4,
+        deterministic: 'yes',
+        undefBehavior: 'invalid',
+        nanBehavior: 'invalid',
+      }),
+    );
+  });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  await expect(page.locator('#opt-max-steps')).toHaveValue('10000000');
+  await expect(page.locator('#opt-max-mem')).toHaveValue('2047');
+  await expect(page.locator('#opt-vscale')).toHaveValue('1');
+  await expect(page.locator('#opt-deterministic')).not.toBeChecked();
+  await expect(page.locator('#opt-undef')).toHaveValue('nondet');
+  await expect(page.locator('#opt-nan')).toHaveValue('nondet');
 });
