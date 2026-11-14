@@ -489,7 +489,8 @@ test('suggests defined functions for the entry point', async ({ page }) => {
   await page.locator('#opt-entry').click();
   const options = page.locator('#entry-menu [role="option"]');
   await expect(options).toHaveCount(1);
-  await expect(options.first()).toHaveText('main');
+  await expect(options.first()).toContainText('main');
+  await expect(options.first().locator('.combo-current')).toHaveText('current');
   await expect(page.locator('#opt-entry')).toHaveAttribute(
     'aria-activedescendant',
     'entry-option-0',
@@ -615,7 +616,7 @@ test('copies the RUN line and generated check lines', async ({
 
   const command = page.locator('#run-command');
   await expect(command).toHaveText(
-    '; RUN: llubi --verbose < %s 2>&1 | FileCheck %s',
+    '; RUN: llubi --verbose --max-mem=67108864 --max-steps=10000000 < %s 2>&1 | FileCheck %s',
   );
   await page.locator('#copy-run').click();
   await expect(page.locator('#copy-status')).toHaveText('Copied to clipboard');
@@ -644,6 +645,7 @@ test('copies the RUN line and generated check lines', async ({
     '; CHECK-NEXT:   %r = call i32 (ptr, ...) @printf',
   );
   expect(checks).toContain('; CHECK-NEXT: Exiting function: main');
+  expect(checks).not.toMatch(/^; CHECK(?:-NEXT)?:\s*$/m);
 });
 
 test('uses not and non-default options in RUN, and generates error checks', async ({
@@ -658,8 +660,9 @@ test('uses not and non-default options in RUN, and generates error checks', asyn
   await expect(page.locator('#status')).toHaveClass(/status-error/);
 
   const command = await page.locator('#run-command').textContent();
-  expect(command).toContain('; RUN: not llubi --verbose --max-steps=1');
-  expect(command).not.toContain('--max-mem');
+  expect(command).toContain(
+    '; RUN: not llubi --verbose --max-mem=67108864 --max-steps=1',
+  );
   expect(command).not.toContain('--vscale');
 
   await page.locator('#copy-checks').click();
@@ -841,6 +844,7 @@ test('generates a complete lit test from the current result', async ({
   expect(fullTest).toContain('; CHECK: Entering function: main');
   expect(fullTest).toMatch(/; CHECK-NEXT: Exiting function: main/);
   expect(fullTest).not.toContain('; CHECK-NEXT: ; CHECK');
+  expect(fullTest).not.toMatch(/^; CHECK(?:-NEXT)?:\s*$/m);
 });
 
 test('the examples drawer squeezes the editor and has explicit close controls', async ({
@@ -1032,7 +1036,7 @@ test('builds a prefilled LLVM issue report', async ({ page }) => {
   expect(body.split('\n').slice(0, 3)).toEqual([
     'Reproducer:',
     '```llvm',
-    '; bin/llubi --verbose input.ll',
+    '; bin/llubi --max-mem=67108864 --max-steps=10000000 --verbose input.ll',
   ]);
   expect(body).toContain('define i32 @main');
   expect(body).toContain('llubi output:');
@@ -1318,8 +1322,325 @@ test('restores focus to the output after a rerun', async ({ page }) => {
   const line = page.locator('.trace-line').nth(1);
   await line.focus();
   await expect(line).toBeFocused();
+  const oldLine = await line.elementHandle();
 
   await page.keyboard.press('Control+Enter');
   await expect(page.locator('#status')).toHaveClass(/status-ok/);
   await expect(page.locator('.trace-line').nth(1)).toBeFocused();
+  expect(await oldLine?.evaluate((node) => node.isConnected)).toBe(false);
+});
+
+
+test('runs with Ctrl+Enter without inserting a blank line', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\n; shortcut');
+  await expect(page.locator('#status')).toHaveText('modified');
+  const linesBefore = await page.locator('.cm-line').count();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(page.locator('.cm-line')).toHaveCount(linesBefore);
+  await expect(editor).toBeFocused();
+});
+
+test('restores focus to a diagnostic after a rerun', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.locator('#examples-toggle').click();
+  await page
+    .locator('#examples-builtin .example-item')
+    .filter({ hasText: 'UB: free out of bounds' })
+    .click();
+  await expect(page.locator('#status')).toHaveClass(/status-error/);
+  const diagnostic = page.locator('.diagnostic-main').first();
+  await diagnostic.focus();
+  await expect(diagnostic).toBeFocused();
+  const oldDiagnostic = await diagnostic.elementHandle();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.locator('#status')).toHaveClass(/status-error/);
+  await expect(page.locator('.diagnostic-main').first()).toBeFocused();
+  expect(await oldDiagnostic?.evaluate((node) => node.isConnected)).toBe(false);
+});
+
+test('keeps the focused example while the catalog loads', async ({ page }) => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/examples.json', async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.locator('#examples-toggle').click();
+  await expect(page.locator('#examples-panel')).toHaveClass(/is-open/);
+  const hello = page.locator('#examples-builtin .example-item').first();
+  await hello.focus();
+  await expect(hello).toBeFocused();
+  release();
+  await expect
+    .poll(async () => page.locator('#examples-tests .example-item').count(), {
+      timeout: 10_000,
+    })
+    .toBeGreaterThan(100);
+  await expect(page.locator('#examples-builtin .example-item').first()).toBeFocused();
+});
+
+test('keeps the entry function picker inside the parameters panel', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 360 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('Control+End');
+  const definitions = Array.from(
+    { length: 30 },
+    (_, index) => `define i32 @f${index}() {\n  ret i32 ${index}\n}`,
+  ).join('\n');
+  await page.keyboard.insertText(`\n${definitions}\n`);
+  await page.locator('#opt-entry').click();
+  await expect(page.locator('#entry-menu')).toBeVisible();
+  await expect(page.locator('#entry-toggle')).toHaveAttribute(
+    'aria-expanded',
+    'true',
+  );
+  const geometry = await page.evaluate(() => {
+    const menu = document.getElementById('entry-menu')!.getBoundingClientRect();
+    const params = document.getElementById('params')!.getBoundingClientRect();
+    return {
+      menuBottom: menu.bottom,
+      menuTop: menu.top,
+      menuHeight: menu.height,
+      panelBottom: params.bottom,
+      viewport: window.innerHeight,
+    };
+  });
+  expect(geometry.menuHeight).toBeGreaterThan(0);
+  expect(geometry.menuTop).toBeGreaterThanOrEqual(0);
+  expect(geometry.menuBottom).toBeLessThanOrEqual(
+    Math.min(geometry.panelBottom, geometry.viewport) + 1,
+  );
+  const activeVisible = await page.evaluate(() => {
+    const menu = document.getElementById('entry-menu')!;
+    const active = menu.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!active) return false;
+    const menuRect = menu.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    return activeRect.top >= menuRect.top && activeRect.bottom <= menuRect.bottom + 1;
+  });
+  expect(activeVisible).toBe(true);
+});
+
+test('clears persisted playground data on request', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\n; persisted marker\n');
+  await page.locator('#theme-select').selectOption('dark');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+  await page.locator('#params-clear-storage').click();
+  await expect(page.locator('#params-clear-storage')).toHaveText(
+    'Saved data cleared',
+  );
+  const storedKeys = await page.evaluate(() =>
+    Object.keys(localStorage).filter((key) => key.startsWith('llubi.')),
+  );
+  expect(storedKeys).toEqual([]);
+
+  await page.reload();
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(page.locator('.cm-content')).not.toContainText(
+    'persisted marker',
+  );
+  await expect(page.locator('#theme-select')).toHaveValue('system');
+});
+
+test('ignores inherited properties in the LangRef index', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.insertText(
+    'define i32 @main() {\n  ret i32 constructor\n}\n',
+  );
+  await page.locator('.cm-line', { hasText: 'constructor' }).click();
+  await expect(page.locator('#langref')).toContainText('ret');
+  await expect(
+    page.locator('#langref a').filter({ hasText: 'constructor' }),
+  ).toHaveCount(0);
+});
+
+test('serves the playground under a content security policy', async ({
+  page,
+}) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  const policy = await page
+    .locator('meta[http-equiv="Content-Security-Policy"]')
+    .getAttribute('content');
+  expect(policy).toContain("worker-src 'self'");
+  expect(policy).toContain("'wasm-unsafe-eval'");
+  await expect(page.locator('#output')).toContainText('Hello from llubi');
+});
+
+
+test('runs with Control and Command Enter on macOS', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', {
+      get: () => 'MacIntel',
+    });
+  });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\n; control shortcut');
+  await expect(page.locator('#status')).toHaveText('modified');
+  const linesBefore = await page.locator('.cm-line').count();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(page.locator('.cm-line')).toHaveCount(linesBefore);
+
+  await page.keyboard.insertText('\n; command shortcut');
+  await expect(page.locator('#status')).toHaveText('modified');
+  const linesAfterEdit = await page.locator('.cm-line').count();
+  await page.keyboard.press('Meta+Enter');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(page.locator('.cm-line')).toHaveCount(linesAfterEdit);
+  await expect(editor).toBeFocused();
+});
+
+test('uses option defaults for blank numeric fields', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  for (const id of ['opt-max-mem', 'opt-max-steps', 'opt-max-stack', 'opt-vscale']) {
+    await page.locator(`#${id}`).fill('');
+  }
+  await page.locator('#run').click();
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(page.locator('#opt-max-mem')).toHaveValue('64');
+  await expect(page.locator('#opt-max-steps')).toHaveValue('10000000');
+  await expect(page.locator('#opt-max-stack')).toHaveValue('256');
+  await expect(page.locator('#opt-vscale')).toHaveValue('4');
+});
+
+test('clears stale diagnostics when parameters change', async ({ page }) => {
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  await page.locator('#opt-max-steps').fill('1');
+  await page.locator('#run').click();
+  await expect(page.locator('#status')).toHaveClass(/status-error/);
+  await expect(page.locator('.cm-error-line')).toHaveCount(1);
+  await page.locator('#opt-max-steps').fill('10000000');
+  await expect(page.locator('.cm-error-line')).toHaveCount(0);
+  await expect(page.locator('#status')).toHaveText('modified');
+});
+
+test('marks the editor modified when an auto-run is cancelled', async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.goto('./');
+  await page.clock.fastForward(1000);
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  const editor = page.locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.insertText('\n; cancelled run');
+  await page.locator('#mode-manual').click();
+  await page.clock.fastForward(1000);
+  await expect(page.locator('#status')).toHaveText('modified');
+  await expect(page.locator('#copy-checks')).toBeDisabled();
+});
+
+test('copies RUN commands without collapsing spaces', async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.getByRole('button', { name: 'Manual' }).click();
+  await page.getByRole('button', { name: 'Parameters' }).click();
+  await page.locator('#opt-argv').fill('alpha  beta');
+  await page.locator('#copy-run').click();
+  const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+  expect(clipboard).toContain("-- 'alpha  beta'");
+});
+
+test('serves the theme bootstrap script and reports no CSP violations', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __cspViolations: string[] }).__cspViolations = [];
+    window.addEventListener('securitypolicyviolation', (event) => {
+      (window as unknown as { __cspViolations: string[] }).__cspViolations.push(
+        event.violatedDirective,
+      );
+    });
+  });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  const response = await page.request.get(
+    new URL('theme-init.js', page.url()).href,
+  );
+  expect(response.ok()).toBe(true);
+  expect(response.headers()['content-type']).toMatch(/javascript/);
+  expect(
+    await page.evaluate(
+      () =>
+        (window as unknown as { __cspViolations?: string[] })
+          .__cspViolations ?? [],
+    ),
+  ).toEqual([]);
+});
+
+
+test('closes the examples overlay when a diagnostic jumps to the editor', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.locator('#examples-toggle').click();
+  await page
+    .locator('#examples-builtin .example-item')
+    .filter({ hasText: 'UB: free out of bounds' })
+    .click();
+  await expect(page.locator('#status')).toHaveClass(/status-error/);
+  await page.locator('#examples-toggle').click();
+  await expect(page.locator('#examples-panel')).toHaveClass(/is-open/);
+
+  const diagnostic = page.locator('.diagnostic-main').first();
+  await diagnostic.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#examples-panel')).not.toHaveClass(/is-open/);
+  await expect(page.locator('.cm-activeLine')).toContainText('free');
+  expect(
+    await page
+      .locator('.editor-stack')
+      .evaluate((element) => (element as HTMLElement).inert),
+  ).toBe(false);
 });

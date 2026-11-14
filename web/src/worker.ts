@@ -1,9 +1,5 @@
-import type {
-  RunResult,
-  WorkerRequest,
-  WorkerResponse,
-} from './protocol';
-import { toWireOptions } from './protocol';
+import type { WorkerRequest, WorkerResponse } from './protocol';
+import { isRunResult, isWorkerRequest, toWireOptions } from './protocol';
 
 interface EmModule {
   cwrap(
@@ -44,12 +40,19 @@ async function getRunFunction(): Promise<(ir: string, options: string) => string
 }
 
 scope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { id, ir, options } = event.data;
+  const request: unknown = event.data;
+  if (!isWorkerRequest(request)) {
+    scope.postMessage({ id: 0, error: 'The interpreter received an invalid request.' });
+    return;
+  }
+  const { id, ir, options } = request;
   try {
     const run = await getRunFunction();
+    scope.postMessage({ id, started: true } satisfies WorkerResponse);
     const text = run(ir, JSON.stringify(toWireOptions(options)));
-    const result = JSON.parse(text) as RunResult;
-    const response: WorkerResponse = { id, result };
+    const parsed: unknown = JSON.parse(text);
+    if (!isRunResult(parsed)) throw new Error('The interpreter returned a malformed result.');
+    const response: WorkerResponse = { id, result: parsed };
     scope.postMessage(response);
   } catch (error) {
     let message = error instanceof Error ? error.message : String(error);

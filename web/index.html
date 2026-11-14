@@ -2,6 +2,11 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+    />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <meta name="text-scale" content="scale" />
@@ -9,31 +14,7 @@
       name="description"
       content="Run LLVM IR in the browser with llubi, LLVM's UB-aware interpreter."
     />
-    <script>
-      (() => {
-        const choices = ['light', 'dark', 'colorblind', 'high-contrast'];
-        let choice = 'system';
-        try {
-          const stored = localStorage.getItem('llubi.theme');
-          if (choices.includes(stored)) choice = stored;
-        } catch {}
-        const effective =
-          choice === 'system'
-            ? matchMedia('(prefers-color-scheme: dark)').matches
-              ? 'dark'
-              : 'light'
-            : choice;
-        if (choice !== 'system')
-          document.documentElement.dataset.theme = effective;
-        else delete document.documentElement.dataset.theme;
-        document
-          .querySelector('meta[name="color-scheme"]')
-          ?.setAttribute(
-            'content',
-            choice === 'system' ? 'light dark' : effective === 'light' ? 'light' : 'dark',
-          );
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
     <title>llubi playground</title>
   </head>
   <body>
@@ -50,6 +31,7 @@
             <span class="theme-label">Theme</span>
             <select
               id="theme-select"
+              aria-label="Theme"
               title="Theme; System follows the OS light or dark appearance"
             >
               <option value="system">System</option>
@@ -148,7 +130,7 @@
               commandfor="run-command"
               aria-describedby="run-command-help"
             ><span id="run-command-text"
-              >; RUN: llubi --verbose &lt; %s 2&gt;&amp;1 | FileCheck %s</span
+              >; RUN: llubi --verbose --max-mem=67108864 --max-steps=10000000 &lt; %s 2&gt;&amp;1 | FileCheck %s</span
             ></button>
             <button
               id="copy-run"
@@ -222,6 +204,8 @@
                 type="button"
                 tabindex="-1"
                 aria-label="Show defined functions"
+                aria-controls="entry-menu"
+                aria-expanded="false"
               >
                 <span aria-hidden="true">▾</span>
               </button>
@@ -467,12 +451,23 @@
           </label>
         </div>
         <div class="params-actions">
-          <button id="params-reset" class="secondary" type="button">Reset defaults</button>
+          <p class="params-storage-note">
+            The IR, parameters, auto-run mode, theme, and pane sizes are saved
+            only in this browser.
+          </p>
+          <div class="params-action-buttons">
+            <button id="params-clear-storage" class="secondary" type="button">
+              Clear saved data
+            </button>
+            <button id="params-reset" class="secondary" type="button">
+              Reset defaults
+            </button>
+          </div>
         </div>
       </section>
 
       <main id="split" class="split">
-        <div id="param-help-descriptions" class="sr-only"></div>
+        <div id="param-help-descriptions" class="sr-only" hidden></div>
         <section class="pane editor-pane" aria-labelledby="editor-pane-title">
           <div class="pane-header">
             <span class="pane-title-group">
@@ -545,6 +540,11 @@
                   <p id="examples-empty" class="empty" hidden>
                     No matching examples.
                   </p>
+                  <p id="examples-error" class="empty" hidden>
+                    Could not load the llubi test catalog. Reopen Examples to
+                    retry.
+                  </p>
+                  <p id="examples-status" class="sr-only" role="status"></p>
                 </div>
               </search>
             </aside>
@@ -560,6 +560,7 @@
               <div
                 id="editor"
                 class="editor-host"
+                tabindex="-1"
                 data-gramm="false"
                 data-gramm_editor="false"
                 data-enable-grammarly="false"
@@ -684,6 +685,8 @@
           class="copy-button"
           type="button"
           aria-label="Close licenses"
+          command="close"
+          commandfor="licenses-dialog"
           autofocus
         >
           close

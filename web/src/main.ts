@@ -9,7 +9,6 @@ import type {
   BuildInfo,
   CompletionCatalog,
   Diagnostic,
-  ExampleCatalog,
   ExampleEntry,
   LangRefIndex,
   LangRefReference,
@@ -20,9 +19,18 @@ import type {
   WorkerRequest,
   WorkerResponse,
 } from './protocol';
-import { DEFAULT_OPTIONS } from './protocol';
+import {
+  DEFAULT_OPTIONS,
+  isCompletionCatalog,
+  isExampleCatalog,
+  isWorkerResponse,
+} from './protocol';
 import { HELLO_IR, UB_IR } from './samples';
-import { setupOutputSplitter, setupSplitter } from './split';
+import {
+  SPLIT_STORAGE_KEYS,
+  setupOutputSplitter,
+  setupSplitter,
+} from './split';
 
 const STORAGE_IR = 'llubi.ir';
 const STORAGE_OPTIONS = 'llubi.options';
@@ -49,6 +57,7 @@ const licensesDialog = byId<HTMLDialogElement>('licenses-dialog');
 const licensesClose = byId<HTMLButtonElement>('licenses-close');
 const licensesBody = byId<HTMLElement>('licenses-body');
 const paramsReset = byId<HTMLButtonElement>('params-reset');
+const paramsClearStorage = byId<HTMLButtonElement>('params-clear-storage');
 const entryInput = byId<HTMLInputElement>('opt-entry');
 const entryCombo = byId<HTMLElement>('entry-combo');
 const entryToggle = byId<HTMLButtonElement>('entry-toggle');
@@ -62,6 +71,8 @@ const examplesTests = byId<HTMLUListElement>('examples-tests');
 const examplesBuiltinTitle = byId<HTMLElement>('examples-builtin-title');
 const examplesTestsTitle = byId<HTMLElement>('examples-tests-title');
 const examplesEmpty = byId<HTMLElement>('examples-empty');
+const examplesError = byId<HTMLElement>('examples-error');
+const examplesStatus = byId<HTMLElement>('examples-status');
 const outputElement = byId<HTMLElement>('output');
 const printOutput = byId<HTMLElement>('print-output');
 const otherOutput = byId<HTMLElement>('other-output');
@@ -80,7 +91,7 @@ const splitElement = byId<HTMLElement>('split');
 const splitter = byId<HTMLElement>('splitter');
 const leftPane = document.querySelector<HTMLElement>('.editor-pane');
 const editorStack = document.querySelector<HTMLElement>('.editor-stack');
-const narrowExamplesQuery = window.matchMedia('(max-width: 820px)');
+const EXAMPLES_OVERLAY_REM = 36;
 
 if (!leftPane) throw new Error('editor pane is missing');
 if (!editorStack) throw new Error('editor stack is missing');
@@ -175,6 +186,7 @@ let scheduled: number | undefined;
 let activeId = 0;
 let busy = false;
 let runTimeout: number | undefined;
+let workerLoadTimeout: number | undefined;
 let worker: Worker | null = null;
 let definedFunctions: string[] = [];
 let entryMatches: string[] = [];
@@ -202,10 +214,18 @@ let copyStatusTimer: number | undefined;
 let lastCopyStatus = '';
 let suppressOutputSync = false;
 let outputRenderToken = 0;
+let outputStale = false;
+let pendingOutputFocus: OutputFocus | null = null;
+let checkLinesFocusReturn: HTMLButtonElement | null = null;
 let refreshToolbarTabStop: () => void = () => {};
 let runCommandOverflowObserver: ResizeObserver | null = null;
 let pendingIRStorage: number | undefined;
 let pendingIRValue = '';
+let examplesOverlay = false;
+let examplesLoadFailed = false;
+let examplesStatusTimer: number | undefined;
+let lastExamplesAnnouncement = '';
+let paramsClearStatusTimer: number | undefined;
 const traceRowsByLine = new Map<number, HTMLElement>();
 const printRowsByLine = new Map<number, HTMLElement>();
 const exampleTruncationObserver = new ResizeObserver((entries) => {
@@ -247,11 +267,18 @@ async function start(): Promise<void> {
     catalog,
     revealTraceForLine,
     onEditorLineSelected,
+    () => {
+      if (!licensesDialog.open) runNow();
+    },
   );
+
+  const examplesOverlayObserver = new ResizeObserver(updateExamplesOverlay);
+  examplesOverlayObserver.observe(editorPane);
+  updateExamplesOverlay();
 
   skipLink.addEventListener('click', (event) => {
     event.preventDefault();
-    editor.view.focus();
+    focusEditor();
   });
 
   setupToolbarKeyboard();
@@ -290,18 +317,27 @@ async function start(): Promise<void> {
     applyOptionsToForm(options);
     saveOptions();
     inputVersion += 1;
+    outputStale = true;
     setCheckLines('');
+    queueMicrotask(() => editor.clearDiagnostics());
     updateRunCommand(options, null);
     scheduleRun(0);
   });
+  paramsClearStorage.addEventListener('click', clearSavedData);
   examplesToggle.addEventListener('click', toggleExamplesPanel);
   examplesClose.addEventListener('click', () => closeExamplesPanel(true));
   examplesFilter.addEventListener('input', renderExamples);
-  narrowExamplesQuery.addEventListener('change', syncExamplesOverlayInert);
   for (const list of [examplesBuiltin, examplesTests]) {
     list.addEventListener('keydown', onExampleListKeydown);
+    list.addEventListener('focusin', (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
+        '.example-item',
+      );
+      if (button) setExampleListTabStop(list, button);
+    });
   }
   document.addEventListener('pointerdown', (event) => {
+    if (licensesDialog.open) return;
     if (!examplesPanel.classList.contains('is-open')) return;
     const target = event.target as Node;
     if (examplesPanel.contains(target) || examplesToggle.contains(target))
@@ -309,10 +345,14 @@ async function start(): Promise<void> {
     closeExamplesPanel(false);
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && examplesPanel.classList.contains('is-open'))
-      closeExamplesPanel(true);
+    if (licensesDialog.open || event.defaultPrevented) return;
+    if (event.key === 'Escape' && examplesPanel.classList.contains('is-open')) {
+      event.preventDefault();
+      closeExamplesPanel(false);
+    }
   });
   document.addEventListener('keydown', (event) => {
+    if (licensesDialog.open || event.defaultPrevented) return;
     if (
       event.key === 'Escape' &&
       !paramsPanel.hidden &&
@@ -320,10 +360,18 @@ async function start(): Promise<void> {
       (paramsPanel.contains(document.activeElement) ||
         document.activeElement === paramsToggle)
     ) {
+      event.preventDefault();
       paramsToggle.focus();
       setParamsOpen(false);
     }
   });
+  document.addEventListener('scroll', positionEntryMenu, {
+    capture: true,
+    passive: true,
+  });
+  window.addEventListener('resize', positionEntryMenu);
+  window.visualViewport?.addEventListener('resize', positionEntryMenu);
+  window.visualViewport?.addEventListener('scroll', positionEntryMenu);
   setupCopyCommands();
   generateTestButton.addEventListener('click', () => {
     void copyText(buildFullTest(), generateTestButton);
@@ -335,6 +383,13 @@ async function start(): Promise<void> {
   licensesDialog.addEventListener('close', () => {
     licensesToggle.setAttribute('aria-expanded', 'false');
     dialogStatus.textContent = '';
+    if (!examplesPanel.classList.contains('is-open')) return;
+    if (examplesLoadFailed)
+      examplesStatus.textContent = 'Could not load the llubi test catalog.';
+    else if (!examplesLoading) {
+      examplesStatus.textContent = '';
+      lastExamplesAnnouncement = '';
+    }
   });
 
   for (const input of Object.values(optionInputs)) {
@@ -363,7 +418,7 @@ async function start(): Promise<void> {
 
   document.addEventListener('keydown', (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-      if (licensesDialog.open) return;
+      if (licensesDialog.open || editor.view.hasFocus) return;
       event.preventDefault();
       runNow();
       return;
@@ -385,9 +440,11 @@ function setRunMode(auto: boolean): void {
   autoRun = auto;
   setStorage(STORAGE_AUTO_RUN, String(autoRun));
   applyRunMode(autoRun);
+  const hadScheduled = scheduled !== undefined;
   window.clearTimeout(scheduled);
   scheduled = undefined;
   if (autoRun) scheduleRun(0);
+  else if (hadScheduled || outputStale) setStatus('modified', 'dirty');
 }
 
 function applyRunMode(auto: boolean): void {
@@ -472,6 +529,32 @@ function removeStorage(key: string): void {
   } catch {}
 }
 
+function clearSavedData(): void {
+  window.clearTimeout(pendingIRStorage);
+  pendingIRStorage = undefined;
+  pendingIRValue = '';
+  for (const key of [
+    STORAGE_IR,
+    STORAGE_OPTIONS,
+    STORAGE_AUTO_RUN,
+    STORAGE_THEME,
+    ...SPLIT_STORAGE_KEYS,
+  ]) {
+    removeStorage(key);
+  }
+  window.clearTimeout(paramsClearStatusTimer);
+  const original =
+    paramsClearStorage.dataset.originalLabel ??
+    (paramsClearStorage.textContent ?? '');
+  paramsClearStorage.dataset.originalLabel = original;
+  paramsClearStorage.textContent = 'Saved data cleared';
+  announceStatus('Saved local data cleared');
+  paramsClearStatusTimer = window.setTimeout(() => {
+    paramsClearStorage.textContent = original;
+    delete paramsClearStorage.dataset.originalLabel;
+  }, 1200);
+}
+
 function loadThemeChoice(): ThemeChoice {
   const stored = getStorage(STORAGE_THEME);
   if (stored === 'system') {
@@ -541,7 +624,9 @@ function setupTheme(): void {
     persistThemeChoice(choice);
   });
   systemDarkTheme.addEventListener('change', syncSystemTheme);
-  window.setInterval(syncSystemTheme, 60_000);
+  window.setInterval(() => {
+    if (!document.hidden) syncSystemTheme();
+  }, 60_000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) syncSystemTheme();
   });
@@ -593,27 +678,40 @@ function placeParameterTooltip(
   const fieldTop = Math.min(anchorRect.top, controlRect.top);
   const fieldBottom = Math.max(anchorRect.bottom, controlRect.bottom);
   const gutter = 8;
-  const spaceAbove = fieldTop - gutter - 6;
-  const spaceBelow = window.innerHeight - gutter - fieldBottom - 6;
+  const visualViewport = window.visualViewport;
+  const viewportTop = visualViewport?.offsetTop ?? 0;
+  const viewportLeft = visualViewport?.offsetLeft ?? 0;
+  const viewportWidth = visualViewport?.width ?? window.innerWidth;
+  const viewportHeight = visualViewport?.height ?? window.innerHeight;
+  const viewportBottom = viewportTop + viewportHeight;
+  const viewportRight = viewportLeft + viewportWidth;
+  const spaceAbove = fieldTop - viewportTop - gutter - 6;
+  const spaceBelow = viewportBottom - gutter - fieldBottom - 6;
   const placeBelow = spaceBelow >= spaceAbove;
   const available = Math.max(
     24,
     Math.min(
       placeBelow ? spaceBelow : spaceAbove,
-      window.innerHeight - 2 * gutter,
+      viewportHeight - 2 * gutter,
     ),
   );
   paramTooltip.style.maxHeight = `${Math.floor(available)}px`;
   const box = paramTooltip.getBoundingClientRect();
-  const maxLeft = Math.max(gutter, window.innerWidth - box.width - gutter);
+  const maxLeft = Math.max(
+    viewportLeft + gutter,
+    viewportRight - box.width - gutter,
+  );
   const left = Math.min(
     maxLeft,
-    Math.max(gutter, (fieldLeft + fieldRight) / 2 - box.width / 2),
+    Math.max(
+      viewportLeft + gutter,
+      (fieldLeft + fieldRight) / 2 - box.width / 2,
+    ),
   );
   const top = Math.min(
-    window.innerHeight - box.height - gutter,
+    viewportBottom - box.height - gutter,
     Math.max(
-      gutter,
+      viewportTop + gutter,
       placeBelow ? fieldBottom + 6 : fieldTop - box.height - 6,
     ),
   );
@@ -752,7 +850,9 @@ function setupParameterHelp(): void {
       if (
         paramTooltip.hidden ||
         paramTooltip.scrollHeight <= paramTooltip.clientHeight ||
-        (event.key !== 'PageDown' && event.key !== 'PageUp')
+        (event.key !== 'PageDown' && event.key !== 'PageUp') ||
+        (document.activeElement !== parameterTooltipControl &&
+          !paramTooltip.contains(document.activeElement))
       )
         return;
       event.preventDefault();
@@ -826,7 +926,13 @@ function setupParameterHelp(): void {
   );
   window.addEventListener('resize', hideParameterTooltip);
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || paramTooltip.hidden) return;
+    if (
+      event.key !== 'Escape' ||
+      paramTooltip.hidden ||
+      licensesDialog.open ||
+      event.defaultPrevented
+    )
+      return;
     event.preventDefault();
     event.stopImmediatePropagation();
     hideParameterTooltip();
@@ -1057,6 +1163,7 @@ function numberValue(
   max: number,
   fallback: number,
 ): number {
+  if (input.value.trim() === '') return fallback;
   const value = Number(input.value);
   if (!Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, Math.trunc(value)));
@@ -1083,7 +1190,9 @@ function onOptionsChanged(): void {
   options = readOptionsFromForm();
   saveOptions();
   inputVersion += 1;
+  outputStale = true;
   setCheckLines('');
+  queueMicrotask(() => editor.clearDiagnostics());
   updateNumericButtons();
   updateRunCommand(options, null);
   scheduleRun();
@@ -1093,6 +1202,8 @@ function onEditorChange(value: string): void {
   scheduleIRStorage(value);
   updateEditorMeta();
   inputVersion += 1;
+  outputStale = true;
+  pendingOutputFocus = null;
   setCheckLines('');
   queueMicrotask(() => editor.clearDiagnostics());
   if (autoRun) scheduleRun();
@@ -1138,14 +1249,17 @@ function openEntryMenu(filter: string): void {
   hideParameterTooltip();
   entryMenuOpen = true;
   entryInput.setAttribute('aria-expanded', 'true');
+  entryToggle.setAttribute('aria-expanded', 'true');
   entryMenu.hidden = false;
   renderEntryMenu(filter);
+  positionEntryMenu();
 }
 
 function closeEntryMenu(): void {
   if (!entryMenuOpen) return;
   entryMenuOpen = false;
   entryInput.setAttribute('aria-expanded', 'false');
+  entryToggle.setAttribute('aria-expanded', 'false');
   entryInput.removeAttribute('aria-activedescendant');
   entryMenu.hidden = true;
   entryActiveIndex = -1;
@@ -1172,13 +1286,54 @@ function renderEntryMenu(filter: string): void {
     item.id = `entry-option-${index}`;
     item.setAttribute('role', 'option');
     item.setAttribute('aria-selected', String(index === entryActiveIndex));
-    if (name === current) item.classList.add('is-current');
+    if (name === current) {
+      item.classList.add('is-current');
+      item.append(element('span', 'combo-current', 'current'));
+    }
     item.addEventListener('mousedown', (event) => event.preventDefault());
     item.addEventListener('click', () => chooseEntryFunction(name));
     return item;
   });
   entryMenu.replaceChildren(...items);
   updateEntryActiveDescendant();
+  positionEntryMenu();
+  scrollEntryOptionIntoView();
+}
+
+function scrollEntryOptionIntoView(): void {
+  const active = entryMenu.children[entryActiveIndex] as HTMLElement | undefined;
+  if (!active) return;
+  const menuRect = entryMenu.getBoundingClientRect();
+  const activeRect = active.getBoundingClientRect();
+  if (activeRect.top < menuRect.top)
+    entryMenu.scrollTop -= menuRect.top - activeRect.top;
+  else if (activeRect.bottom > menuRect.bottom)
+    entryMenu.scrollTop += activeRect.bottom - menuRect.bottom;
+}
+
+function positionEntryMenu(): void {
+  if (!entryMenuOpen) return;
+  const menuGap = 4;
+  const maxHeight = 200;
+  const combo = entryCombo.getBoundingClientRect();
+  const panel = paramsPanel.getBoundingClientRect();
+  const visualViewport = window.visualViewport;
+  const viewportTop = visualViewport?.offsetTop ?? 0;
+  const viewportBottom = Math.min(
+    panel.bottom,
+    viewportTop + (visualViewport?.height ?? window.innerHeight),
+  );
+  if (combo.bottom < viewportTop || combo.top > viewportBottom) {
+    closeEntryMenu();
+    return;
+  }
+  const spaceBelow = viewportBottom - combo.bottom - menuGap;
+  const spaceAbove = combo.top - Math.max(panel.top, viewportTop) - menuGap;
+  const placeAbove = spaceAbove > spaceBelow;
+  const available = Math.max(24, Math.min(maxHeight, placeAbove ? spaceAbove : spaceBelow));
+  entryMenu.style.maxHeight = `${Math.floor(available)}px`;
+  entryMenu.style.top = placeAbove ? 'auto' : `calc(100% + ${menuGap}px)`;
+  entryMenu.style.bottom = placeAbove ? `calc(100% + ${menuGap}px)` : 'auto';
 }
 
 function updateEntryActiveDescendant(): void {
@@ -1195,8 +1350,7 @@ function setEntryActive(index: number): void {
     item.setAttribute('aria-selected', String(itemIndex === entryActiveIndex));
   });
   updateEntryActiveDescendant();
-  const active = entryMenu.children[entryActiveIndex] as HTMLElement | undefined;
-  active?.scrollIntoView({ block: 'nearest' });
+  scrollEntryOptionIntoView();
 }
 
 function onEntryKeydown(event: KeyboardEvent): void {
@@ -1234,7 +1388,8 @@ function chooseEntryFunction(name: string): void {
 }
 
 function loadExample(example: ExampleEntry): void {
-  options = { ...DEFAULT_OPTIONS, ...(example.options ?? {}), verbose: true };
+  options = sanitizeOptions({ ...DEFAULT_OPTIONS, ...(example.options ?? {}) });
+  options.verbose = true;
   applyOptionsToForm(options);
   saveOptions();
   editor.setValue(example.ir);
@@ -1242,9 +1397,9 @@ function loadExample(example: ExampleEntry): void {
   inputVersion += 1;
   setCheckLines('');
   updateRunCommand(options, null);
-  if (window.matchMedia('(max-width: 820px)').matches) {
+  if (examplesOverlay) {
     closeExamplesPanel(false);
-    editor.view.focus();
+    focusEditor();
   }
   runNow();
 }
@@ -1254,20 +1409,45 @@ function toggleExamplesPanel(): void {
   else openExamplesPanel();
 }
 
+function updateExamplesOverlay(): void {
+  const rootFontSize =
+    Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const overlay =
+    editorPane.getBoundingClientRect().width <=
+    EXAMPLES_OVERLAY_REM * rootFontSize;
+  if (overlay === examplesOverlay) {
+    syncExamplesOverlayInert();
+    return;
+  }
+  examplesOverlay = overlay;
+  if (
+    overlay &&
+    examplesPanel.classList.contains('is-open') &&
+    editorStackElement.contains(document.activeElement)
+  ) {
+    examplesFilter.focus();
+  }
+  syncExamplesOverlayInert();
+}
+
 function syncExamplesOverlayInert(): void {
-  const overlay = narrowExamplesQuery.matches;
   const open = examplesPanel.classList.contains('is-open');
-  editorStackElement.inert = overlay && open;
+  editorStackElement.inert = examplesOverlay && open;
 }
 
 function openExamplesPanel(): void {
   examplesPanel.classList.add('is-open');
-  void loadExamples();
   examplesPanel.setAttribute('aria-hidden', 'false');
   examplesPanel.removeAttribute('inert');
   examplesToggle.setAttribute('aria-expanded', 'true');
+  updateExamplesOverlay();
   syncExamplesOverlayInert();
   renderExamples();
+  if (examplesLoaded && !examplesLoadFailed) {
+    examplesStatus.textContent = '';
+    lastExamplesAnnouncement = '';
+  }
+  void loadExamples();
   examplesFilter.focus();
 }
 
@@ -1282,12 +1462,27 @@ function closeExamplesPanel(restoreFocus: boolean): void {
   syncExamplesOverlayInert();
 }
 
+function focusEditor(): void {
+  if (
+    editorStackElement.inert &&
+    examplesPanel.classList.contains('is-open')
+  )
+    closeExamplesPanel(false);
+  editor.view.focus();
+}
+
 function renderExamples(): void {
   const query = examplesFilter.value.trim().toLowerCase();
   const matches = (example: ExampleEntry) =>
     !query || example.name.toLowerCase().includes(query);
   const builtins = BUILTIN_EXAMPLES.filter(matches);
   const tests = testExamples.filter(matches);
+  const focused = document.activeElement;
+  const focusedButton =
+    focused instanceof HTMLElement
+      ? focused.closest<HTMLButtonElement>('.example-item')
+      : null;
+  const focusedName = focusedButton?.dataset.exampleName;
 
   exampleTruncationObserver.disconnect();
   examplesBuiltin.replaceChildren(
@@ -1298,10 +1493,53 @@ function renderExamples(): void {
   );
   examplesBuiltinTitle.hidden = builtins.length === 0;
   examplesTestsTitle.hidden = tests.length === 0;
-  examplesEmpty.hidden = builtins.length + tests.length > 0;
+  examplesEmpty.hidden =
+    examplesLoadFailed || builtins.length + tests.length > 0;
+  examplesError.hidden = !examplesLoadFailed;
   for (const list of [examplesBuiltin, examplesTests]) {
     setExampleListTabStop(list);
   }
+  if (focusedName) {
+    const restored = [examplesBuiltin, examplesTests]
+      .map((list) =>
+        list.querySelector<HTMLButtonElement>(
+          `.example-item[data-example-name="${CSS.escape(focusedName)}"]`,
+        ),
+      )
+      .find((button): button is HTMLButtonElement => button !== null);
+    if (restored) {
+      const list = restored.closest('ul');
+      if (list instanceof HTMLUListElement) setExampleListTabStop(list, restored);
+      restored.focus();
+    } else if (focusedButton) {
+      examplesFilter.focus();
+    }
+  }
+  announceExamplesResult(query, builtins.length + tests.length);
+}
+
+function announceExamplesResult(query: string, total: number): void {
+  window.clearTimeout(examplesStatusTimer);
+  if (!query) {
+    if (examplesLoaded && !examplesLoadFailed && !licensesDialog.open)
+      examplesStatus.textContent = '';
+    return;
+  }
+  examplesStatusTimer = window.setTimeout(() => {
+    if (
+      examplesLoadFailed ||
+      licensesDialog.open ||
+      !examplesPanel.classList.contains('is-open')
+    )
+      return;
+    const message =
+      total === 0
+        ? 'No matching examples'
+        : `${total} example${total === 1 ? '' : 's'} match`;
+    examplesStatus.textContent =
+      message === lastExamplesAnnouncement ? `${message}\u00A0` : message;
+    lastExamplesAnnouncement = examplesStatus.textContent;
+  }, 300);
 }
 
 function setExampleListTabStop(list: HTMLUListElement, active?: HTMLElement): void {
@@ -1344,6 +1582,7 @@ function createExampleItem(example: ExampleEntry): HTMLLIElement {
   const button = element('button', 'example-item');
   button.type = 'button';
   button.tabIndex = -1;
+  button.dataset.exampleName = example.name;
   button.title = example.run
     ? `${example.name}\n; RUN: ${example.run}`
     : example.name;
@@ -1357,18 +1596,30 @@ function createExampleItem(example: ExampleEntry): HTMLLIElement {
 async function loadExamples(): Promise<void> {
   if (examplesLoaded || examplesLoading) return;
   examplesLoading = true;
+  const canAnnounce =
+    examplesPanel.classList.contains('is-open') && !licensesDialog.open;
+  examplesLoadFailed = false;
+  examplesError.hidden = true;
+  if (canAnnounce)
+    examplesStatus.textContent = 'Loading the llubi test catalog.';
   try {
-    const response = await fetch(new URL('examples.json', document.baseURI), {
-      cache: 'no-cache',
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const catalog = (await response.json()) as ExampleCatalog;
-    testExamples = catalog.examples ?? [];
+    const catalog = await fetchJson('examples.json', 10_000);
+    if (!isExampleCatalog(catalog)) throw new Error('invalid example catalog');
+    testExamples = catalog.examples;
     examplesLoaded = true;
+    examplesLoadFailed = false;
+    if (examplesPanel.classList.contains('is-open') && !licensesDialog.open) {
+      examplesStatus.textContent = '';
+      lastExamplesAnnouncement = '';
+    }
     examplesTestsTitle.textContent = `llubi tests (${testExamples.length})`;
     if (examplesPanel.classList.contains('is-open')) renderExamples();
   } catch (error) {
+    examplesLoadFailed = true;
     console.warn('example catalog is unavailable', error);
+    if (examplesPanel.classList.contains('is-open') && !licensesDialog.open)
+      examplesStatus.textContent = 'Could not load the llubi test catalog.';
+    if (examplesPanel.classList.contains('is-open')) renderExamples();
   } finally {
     examplesLoading = false;
   }
@@ -1387,8 +1638,11 @@ function runNow(): void {
   window.clearTimeout(scheduled);
   scheduled = undefined;
   normalizeNumericInputs();
+  outputRenderToken += 1;
+  pendingOutputFocus = null;
   const id = ++activeId;
   if (busy) destroyWorker();
+  clearRunTimers();
   busy = true;
   setRunning(true);
   outputElement.setAttribute('aria-busy', 'true');
@@ -1409,20 +1663,35 @@ function runNow(): void {
   updateRunCommand(activeRunOptions, null);
   saveOptions();
 
-  const current = ensureWorker();
-  current.postMessage(request);
+  try {
+    const current = ensureWorker();
+    current.postMessage(request);
+  } catch (error) {
+    destroyWorker();
+    busy = false;
+    setRunning(false);
+    outputElement.setAttribute('aria-busy', 'false');
+    renderFatal(
+      `Could not start the interpreter worker: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      false,
+    );
+    setStatus('worker unavailable', 'error');
+    return;
+  }
 
-  window.clearTimeout(runTimeout);
-  runTimeout = window.setTimeout(() => {
+  workerLoadTimeout = window.setTimeout(() => {
     if (id !== activeId) return;
+    if (discardSupersededRun()) return;
     activeId++;
     destroyWorker();
     busy = false;
     setRunning(false);
     outputElement.setAttribute('aria-busy', 'false');
-    renderFatal('Execution exceeded the 10 second web timeout.');
-    setStatus('timeout', 'error');
-  }, 10_000);
+    renderFatal('The interpreter did not finish loading within 60 seconds.', false);
+    setStatus('load timeout', 'error');
+  }, 60_000);
 }
 
 function ensureWorker(): Worker {
@@ -1430,48 +1699,124 @@ function ensureWorker(): Worker {
   worker = new Worker(new URL('./worker.ts', import.meta.url), {
     type: 'module',
   });
-  worker.onmessage = (event: MessageEvent<WorkerResponse>) => handleWorkerMessage(event.data);
+  worker.onmessage = (event: MessageEvent<unknown>) =>
+    handleWorkerMessage(event.data);
   worker.onerror = (event) => {
     event.preventDefault();
-    if (!busy) return;
+    if (!busy) {
+      destroyWorker();
+      return;
+    }
+    if (discardSupersededRun()) return;
     activeId++;
     destroyWorker();
     busy = false;
     setRunning(false);
     outputElement.setAttribute('aria-busy', 'false');
-    renderFatal(event.message || 'The interpreter worker crashed.');
+    renderFatal(event.message || 'The interpreter worker crashed.', false);
     setStatus('worker crashed', 'error');
   };
   return worker;
 }
 
-function handleWorkerMessage(message: WorkerResponse): void {
-  if (message.id !== activeId) return;
+function handleWorkerMessage(message: unknown): void {
+  if (
+    !message ||
+    typeof message !== 'object' ||
+    Array.isArray(message)
+  ) {
+    if (discardSupersededRun()) return;
+    destroyWorker();
+    busy = false;
+    setRunning(false);
+    outputElement.setAttribute('aria-busy', 'false');
+    renderFatal('The interpreter returned a malformed response.', false);
+    setStatus('internal error', 'error');
+    return;
+  }
+  const response = message as Partial<WorkerResponse>;
+  if (response.id !== activeId) return;
+  if (!isWorkerResponse(response)) {
+    if (discardSupersededRun()) return;
+    destroyWorker();
+    busy = false;
+    setRunning(false);
+    outputElement.setAttribute('aria-busy', 'false');
+    renderFatal('The interpreter returned a malformed response.', false);
+    setStatus('internal error', 'error');
+    return;
+  }
+  if (response.started === true) {
+    window.clearTimeout(workerLoadTimeout);
+    workerLoadTimeout = undefined;
+    window.clearTimeout(runTimeout);
+    runTimeout = window.setTimeout(() => {
+      if (response.id !== activeId) return;
+      if (discardSupersededRun()) return;
+      activeId++;
+      destroyWorker();
+      busy = false;
+      setRunning(false);
+      outputElement.setAttribute('aria-busy', 'false');
+      renderFatal('Execution exceeded the 10 second web timeout.', false);
+      setStatus('timeout', 'error');
+    }, 10_000);
+    return;
+  }
+  clearRunTimers();
+  busy = false;
+  setRunning(false);
+  if (activeRunVersion !== inputVersion) {
+    if (response.error) destroyWorker();
+    outputElement.setAttribute('aria-busy', 'false');
+    setStatus('modified', 'dirty');
+    return;
+  }
+  if (response.error) {
+    destroyWorker();
+    renderFatal(response.error);
+    setStatus('internal error', 'error');
+    return;
+  }
+  if (!response.result) {
+    destroyWorker();
+    renderFatal('The interpreter returned an empty response.', false);
+    setStatus('internal error', 'error');
+    return;
+  }
+  try {
+    renderResult(response.result, activeRunOptions ?? options);
+  } catch (error) {
+    destroyWorker();
+    renderFatal(
+      `The interpreter returned an unreadable result: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      false,
+    );
+    setStatus('internal error', 'error');
+  }
+}
+
+function clearRunTimers(): void {
   window.clearTimeout(runTimeout);
+  runTimeout = undefined;
+  window.clearTimeout(workerLoadTimeout);
+  workerLoadTimeout = undefined;
+}
+
+function discardSupersededRun(): boolean {
+  if (activeRunVersion === inputVersion) return false;
+  destroyWorker();
   busy = false;
   setRunning(false);
   outputElement.setAttribute('aria-busy', 'false');
-  if (activeRunVersion !== inputVersion) {
-    if (message.error) destroyWorker();
-    return;
-  }
-  if (message.error) {
-    destroyWorker();
-    renderFatal(message.error);
-    setStatus('internal error', 'error');
-    return;
-  }
-  if (!message.result) {
-    destroyWorker();
-    renderFatal('The interpreter returned an empty response.');
-    setStatus('internal error', 'error');
-    return;
-  }
-  renderResult(message.result, activeRunOptions ?? options);
+  setStatus('modified', 'dirty');
+  return true;
 }
 
 function setRunning(running: boolean): void {
-  if (!running && document.activeElement === stopButton) editor.view.focus();
+  if (!running && document.activeElement === stopButton) focusEditor();
   stopButton.hidden = !running;
   refreshToolbarTabStop();
 }
@@ -1479,6 +1824,7 @@ function setRunning(running: boolean): void {
 function stopRun(): void {
   if (!busy) return;
   outputRenderToken += 1;
+  pendingOutputFocus = null;
   const outputFocus = captureOutputFocus();
   window.clearTimeout(scheduled);
   scheduled = undefined;
@@ -1492,6 +1838,7 @@ function stopRun(): void {
   lastRunIR = '';
   lastRunResult = null;
   lastRunCrash = null;
+  outputStale = false;
   updateReportButton();
   outputMeta.textContent = '';
   traceRowsByLine.clear();
@@ -1505,8 +1852,7 @@ function stopRun(): void {
 }
 
 function destroyWorker(): void {
-  window.clearTimeout(runTimeout);
-  runTimeout = undefined;
+  clearRunTimers();
   if (!worker) return;
   worker.onmessage = null;
   worker.onerror = null;
@@ -1518,33 +1864,42 @@ let lastStatusAnnouncement = '';
 let lastDialogAnnouncement = '';
 
 function announceStatus(text: string): void {
+  if (licensesDialog.open) {
+    dialogStatus.textContent =
+      text === lastDialogAnnouncement ? `${text}\u00A0` : text;
+    lastDialogAnnouncement = dialogStatus.textContent;
+    return;
+  }
   statusLive.textContent =
     text === lastStatusAnnouncement ? `${text}\u00A0` : text;
   lastStatusAnnouncement = statusLive.textContent;
-  if (!licensesDialog.open) return;
-  dialogStatus.textContent =
-    text === lastDialogAnnouncement ? `${text}\u00A0` : text;
-  lastDialogAnnouncement = dialogStatus.textContent;
 }
 
 function setStatus(
   text: string,
   kind: 'idle' | 'running' | 'ok' | 'warn' | 'error' | 'dirty',
+  announcement = text,
 ): void {
   const className = `status status-${kind}`;
-  if (statusElement.textContent === text && statusElement.className === className)
-    return;
-  statusElement.textContent = text;
-  statusElement.className = className;
-  if (kind !== 'running' && kind !== 'dirty') announceStatus(text);
+  if (
+    statusElement.textContent !== text ||
+    statusElement.className !== className
+  ) {
+    statusElement.textContent = text;
+    statusElement.className = className;
+  }
+  if (kind !== 'running' && kind !== 'dirty') announceStatus(announcement);
 }
 
 function renderEmpty(): void {
   outputRenderToken += 1;
+  pendingOutputFocus = null;
   const outputFocus = captureOutputFocus();
   traceRowsByLine.clear();
   printRowsByLine.clear();
+  outputStale = false;
   outputMeta.textContent = '';
+  outputElement.setAttribute('aria-busy', 'false');
   setCheckLines('');
   updateReportButton();
   printOutput.replaceChildren(
@@ -1564,12 +1919,22 @@ function recordCrash(message: string): void {
   updateReportButton();
 }
 
-function renderFatal(message: string): void {
+function renderFatal(message: string, crash = true): void {
   outputRenderToken += 1;
+  pendingOutputFocus = null;
   const outputFocus = captureOutputFocus();
   traceRowsByLine.clear();
   printRowsByLine.clear();
-  recordCrash(message);
+  outputStale = false;
+  outputElement.setAttribute('aria-busy', 'false');
+  if (crash) {
+    recordCrash(message);
+  } else {
+    lastRunIR = '';
+    lastRunResult = null;
+    lastRunCrash = null;
+    updateReportButton();
+  }
   editor.clearDiagnostics();
   setCheckLines('');
   const box = element('div', 'result result-error');
@@ -1601,10 +1966,8 @@ function buildOptionFlags(runOptions: RunOptions): string[] {
   if (runOptions.fakeArgv0)
     flags.push(`--fake-argv0=${shellQuote(runOptions.fakeArgv0)}`);
   if (runOptions.deterministic) flags.push('--deterministic');
-  if (runOptions.maxMemMiB !== DEFAULT_OPTIONS.maxMemMiB)
-    flags.push(`--max-mem=${runOptions.maxMemMiB * 1024 * 1024}`);
-  if (runOptions.maxSteps !== DEFAULT_OPTIONS.maxSteps)
-    flags.push(`--max-steps=${runOptions.maxSteps}`);
+  flags.push(`--max-mem=${runOptions.maxMemMiB * 1024 * 1024}`);
+  flags.push(`--max-steps=${runOptions.maxSteps}`);
   if (runOptions.maxStackDepth !== DEFAULT_OPTIONS.maxStackDepth)
     flags.push(`--max-stack-depth=${runOptions.maxStackDepth}`);
   if (runOptions.vscale !== DEFAULT_OPTIONS.vscale)
@@ -1648,12 +2011,31 @@ function updateRunCommandOverflow(): void {
   );
 }
 
+function stdoutLines(value: string): string[] {
+  const lines = value.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+
+function stdoutRemainderLines(result: RunResult): string[] {
+  const lines = stdoutLines(result.stdout);
+  const traceLines = result.trace
+    .filter((entry) => entry.kind === 'stdout')
+    .map((entry) => entry.text);
+  if (traceLines.length === 0) return lines;
+  if (traceLines.length >= lines.length) return [];
+  return traceLines.every((line, index) => line === lines[index])
+    ? lines.slice(traceLines.length)
+    : [];
+}
+
 function buildOutputLines(
   result: RunResult,
   runOptions: RunOptions,
 ): string[] {
   const lines: string[] = [];
   for (const entry of result.trace) lines.push(...entry.text.split('\n'));
+  lines.push(...stdoutRemainderLines(result));
 
   if (result.stderr) {
     const stderr = result.stderr
@@ -1733,6 +2115,8 @@ function buildReportTitle(): string {
 
 function buildReproducerRunLine(runOptions: RunOptions): string {
   const parts = ['; bin/llubi', ...buildOptionFlags(runOptions), '--verbose', 'input.ll'];
+  if (runOptions.argv.length > 0)
+    parts.push('--', ...runOptions.argv.map(shellQuote));
   return parts.join(' ');
 }
 
@@ -1767,7 +2151,10 @@ function buildReportBody(): string {
 }
 
 function updateReportButton(): void {
-  reportBugButton.disabled = !lastRunIR || (!lastRunResult && !lastRunCrash);
+  const disabled = !lastRunIR || (!lastRunResult && !lastRunCrash);
+  if (disabled && document.activeElement === reportBugButton)
+    document.getElementById('other-output-title')?.focus();
+  reportBugButton.disabled = disabled;
   reportBugButton.classList.toggle('is-crash', lastRunCrash !== null);
 }
 
@@ -1789,9 +2176,26 @@ function openBugReport(): void {
 
 function setCheckLines(text: string): void {
   lastCheckLines = text;
-  copyChecksButton.disabled = text.length === 0;
-  generateTestButton.disabled = text.length === 0;
+  const disable = text.length === 0;
+  if (disable) {
+    const active = document.activeElement;
+    if (active === copyChecksButton || active === generateTestButton) {
+      const heading = document.getElementById('other-output-title');
+      if (heading) {
+        if (active instanceof HTMLButtonElement)
+          checkLinesFocusReturn = active;
+        heading.focus();
+      }
+    }
+  }
+  copyChecksButton.disabled = disable;
+  generateTestButton.disabled = disable;
   checkLinesSource.textContent = text;
+  if (!disable && checkLinesFocusReturn) {
+    if (document.activeElement === document.getElementById('other-output-title'))
+      checkLinesFocusReturn.focus();
+    checkLinesFocusReturn = null;
+  }
 }
 
 function stripTestDirectives(ir: string): string {
@@ -1840,7 +2244,7 @@ function copyTargetText(target: HTMLElement): string {
   if (target.matches('input, textarea')) {
     return (target as HTMLInputElement | HTMLTextAreaElement).value.trim();
   }
-  return target.innerText.trim();
+  return (target.textContent ?? '').trim();
 }
 
 function feedbackTarget(source: HTMLButtonElement): HTMLButtonElement {
@@ -1888,7 +2292,11 @@ async function copyText(text: string, button: HTMLButtonElement): Promise<void> 
     await navigator.clipboard.writeText(text);
     copied = true;
   } catch {
-    copied = fallbackCopy(text);
+    try {
+      copied = fallbackCopy(text);
+    } catch {
+      copied = false;
+    }
   }
   announceCopyStatus(copied ? 'Copied to clipboard' : 'Copy failed');
   const originalText =
@@ -1942,6 +2350,8 @@ function fallbackCopy(text: string): boolean {
 function renderResult(result: RunResult, runOptions: RunOptions): void {
   const token = ++outputRenderToken;
   const outputFocus = captureOutputFocus();
+  pendingOutputFocus = null;
+  outputStale = false;
   traceRowsByLine.clear();
   printRowsByLine.clear();
   lastRunIR = activeRunIR || editor.getValue();
@@ -1954,7 +2364,11 @@ function renderResult(result: RunResult, runOptions: RunOptions): void {
     result.truncated ? ' · truncated' : ''
   }`;
   updateRunCommand(runOptions, result);
-  setCheckLines(buildCheckLines(result, runOptions));
+  try {
+    setCheckLines(buildCheckLines(result, runOptions));
+  } catch {
+    setCheckLines('');
+  }
 
   const failed = !result.ok || result.exit.kind === 'failed';
   const warning =
@@ -1963,9 +2377,18 @@ function renderResult(result: RunResult, runOptions: RunOptions): void {
       result.exit.kind === 'terminated' ||
       (result.exit.kind === 'exited' && result.exit.code !== 0));
 
+  const statusText = `${result.exit.kind} ${result.exit.code}`;
+  const diagnostic = failed || warning
+    ? result.diagnostics.find((item) => item.severity === 'error') ??
+      result.diagnostics[0]
+    : undefined;
+  const truncatedNote = result.truncated ? '; trace truncated' : '';
   setStatus(
-    `${result.exit.kind} ${result.exit.code}`,
+    statusText,
     failed ? 'error' : warning ? 'warn' : 'ok',
+    diagnostic
+      ? `${statusText}: ${shortMessage(diagnostic.message)}${truncatedNote}`
+      : `${statusText}${truncatedNote}`,
   );
 
   const root = element('div', 'result');
@@ -1979,9 +2402,9 @@ function renderResult(result: RunResult, runOptions: RunOptions): void {
 
   if (result.diagnostics.length > 0) {
     const list = element('div', 'diagnostics');
-    for (const diagnostic of result.diagnostics) {
-      list.append(renderDiagnostic(diagnostic));
-    }
+    result.diagnostics.forEach((diagnostic, index) => {
+      list.append(renderDiagnostic(diagnostic, index));
+    });
     root.append(list);
   }
 
@@ -1991,9 +2414,20 @@ function renderResult(result: RunResult, runOptions: RunOptions): void {
 
   const printDone = renderProgramOutput(result, token);
   otherOutput.replaceChildren(root);
+  pendingOutputFocus = outputFocus;
+  tryRestorePendingOutputFocus();
   void Promise.all([traceDone, printDone]).then(() => {
-    if (token === outputRenderToken) restoreOutputFocus(outputFocus);
+    if (token !== outputRenderToken) return;
+    const focus = pendingOutputFocus;
+    pendingOutputFocus = null;
+    if (focus) restoreOutputFocus(focus);
+    outputElement.setAttribute('aria-busy', 'false');
   });
+}
+
+function shortMessage(message: string): string {
+  const line = message.split(/\r?\n/, 1)[0].trim();
+  return line.length > 200 ? `${line.slice(0, 197)}…` : line;
 }
 
 function yieldToMain(): Promise<void> {
@@ -2013,14 +2447,17 @@ async function appendInChunks<T>(
   token: number,
   onDone: () => void,
 ): Promise<void> {
-  const chunkSize = 250;
   let index = 0;
   while (index < items.length) {
     if (token !== outputRenderToken) return;
     const fragment = document.createDocumentFragment();
-    const end = Math.min(items.length, index + chunkSize);
-    for (; index < end; index += 1) fragment.append(create(items[index]));
+    const deadline = performance.now() + 50;
+    do {
+      fragment.append(create(items[index]));
+      index += 1;
+    } while (index < items.length && performance.now() < deadline);
     container.append(fragment);
+    tryRestorePendingOutputFocus();
     if (index < items.length) await yieldToMain();
   }
   if (token !== outputRenderToken) return;
@@ -2035,6 +2472,7 @@ function createPrintLine(entry: TraceEntry): HTMLElement {
     line.dataset.line = String(entry.line);
     line.title = `Jump to line ${entry.line}`;
     line.addEventListener('click', () => {
+      if (outputStale) return;
       activatePrintRow(line);
       revealOutputLine(entry.line);
     });
@@ -2063,9 +2501,13 @@ function renderProgramOutput(
 
   const lines = element('div', 'print-lines');
   printOutput.replaceChildren(lines);
-  return appendInChunks(lines, entries, createPrintLine, token, () =>
-    setupPrintRoving(lines),
-  );
+  const remainder = stdoutRemainderLines(result).join('\n');
+  const done = appendInChunks(lines, entries, createPrintLine, token, () => {
+    if (remainder && token === outputRenderToken)
+      lines.append(element('pre', 'output-text', remainder));
+    setupPrintRoving(lines);
+  });
+  return done;
 }
 
 function setupPrintRoving(container: HTMLElement): void {
@@ -2076,7 +2518,11 @@ function setupPrintRoving(container: HTMLElement): void {
   const setTabStop = (active: HTMLButtonElement) => {
     for (const button of buttons) button.tabIndex = button === active ? 0 : -1;
   };
-  setTabStop(buttons[0]);
+  const active =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement.closest<HTMLButtonElement>('.print-line')
+      : null;
+  setTabStop(active && container.contains(active) ? active : buttons[0]);
   container.addEventListener('focusin', (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
       '.print-line',
@@ -2168,6 +2614,7 @@ function createTraceRow(entry: TraceEntry): HTMLElement {
   if (entry.line > 0) {
     text.title = `Jump to line ${entry.line}`;
     text.addEventListener('click', () => {
+      if (outputStale) return;
       activateTraceRow(row);
       revealOutputLine(entry.line);
     });
@@ -2190,6 +2637,7 @@ function createTraceRow(entry: TraceEntry): HTMLElement {
     } on line ${entry.targetLine}`;
     target.setAttribute('aria-label', target.title);
     target.addEventListener('click', () => {
+      if (outputStale) return;
       activateTraceRow(row);
       revealOutputLine(entry.targetLine ?? 1);
     });
@@ -2221,7 +2669,15 @@ function setupTraceRoving(container: HTMLElement): void {
       target.tabIndex = target.closest('.trace-row') === activeRow ? 0 : -1;
     }
   };
-  setTabStop(lines[0]);
+  const activeRow =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement.closest<HTMLElement>('.trace-row')
+      : null;
+  const activeLine =
+    activeRow && container.contains(activeRow)
+      ? activeRow.querySelector<HTMLButtonElement>('.trace-line:not(:disabled)')
+      : null;
+  setTabStop(activeLine ?? lines[0]);
   container.addEventListener('focusin', (event) => {
     const element = event.target as HTMLElement;
     const row = element.closest('.trace-row');
@@ -2299,10 +2755,13 @@ function stripIrCommentAndStrings(line: string): string {
 function intrinsicAnchor(name: string, index: LangRefIndex): string | null {
   let candidate = name;
   while (candidate.includes('.')) {
-    if (index.intrinsics[candidate]) return index.intrinsics[candidate];
+    if (Object.hasOwn(index.intrinsics, candidate))
+      return index.intrinsics[candidate];
     candidate = candidate.slice(0, candidate.lastIndexOf('.'));
   }
-  return index.intrinsics[candidate] ?? null;
+  return Object.hasOwn(index.intrinsics, candidate)
+    ? index.intrinsics[candidate]
+    : null;
 }
 
 function collectLangRefReferences(
@@ -2318,7 +2777,9 @@ function collectLangRefReferences(
     if (before === '@' || before === '%' || before === '!' || before === '.')
       continue;
     if (code[position + match[0].length] === ':') continue;
-    const anchor = index.instructions[match[0]];
+    const anchor = Object.hasOwn(index.instructions, match[0])
+      ? index.instructions[match[0]]
+      : undefined;
     if (anchor) instructionAnchors.set(match[0], anchor);
   }
 
@@ -2344,7 +2805,9 @@ function collectLangRefReferences(
 
   for (const match of code.matchAll(/!([A-Za-z][A-Za-z0-9_.]*)/g)) {
     const name = match[1];
-    const anchor = index.metadata[name];
+    const anchor = Object.hasOwn(index.metadata, name)
+      ? index.metadata[name]
+      : undefined;
     if (anchor) add(match.index ?? 0, 'metadata', `!${name}`, anchor);
   }
 
@@ -2355,18 +2818,26 @@ function collectLangRefReferences(
       continue;
     if (code[position + match[0].length] === ':') continue;
     const word = match[0];
-    const instruction = index.instructions[word];
+    const instruction = Object.hasOwn(index.instructions, word)
+      ? index.instructions[word]
+      : undefined;
     if (instruction) {
       add(position, 'instruction', word, instruction);
       continue;
     }
-    const keyword = index.keywords[word];
+    const keyword = Object.hasOwn(index.keywords, word)
+      ? index.keywords[word]
+      : undefined;
     if (keyword) {
       add(position, 'keyword', word, keyword);
       continue;
     }
-    const owners = index.instructionKeywords[word];
-    const owner = owners?.find((name) => instructionAnchors.has(name));
+    const owners = Object.hasOwn(index.instructionKeywords, word)
+      ? index.instructionKeywords[word]
+      : undefined;
+    const owner = Array.isArray(owners)
+      ? owners.find((name) => instructionAnchors.has(name))
+      : undefined;
     if (owner) {
       add(position, 'keyword', word, instructionAnchors.get(owner) ?? '');
     }
@@ -2405,12 +2876,17 @@ function updateLangRefForLine(line: number): void {
   }
 
   const index = langRefIndex;
+  const baseUrl = externalHref(index.baseUrl, ['llvm.org', 'www.llvm.org']);
+  if (!baseUrl) {
+    renderLangRefEmpty('LangRef is unavailable');
+    return;
+  }
   langRefBar.replaceChildren(
     element('span', 'langref-label', 'LangRef'),
     ...references.map((reference) => {
       const link = document.createElement('a');
       link.className = `langref-link langref-${reference.kind}`;
-      link.href = `${index.baseUrl}#${encodeURIComponent(reference.anchor)}`;
+      link.href = `${baseUrl}#${encodeURIComponent(reference.anchor)}`;
       link.target = '_blank';
       link.rel = 'noreferrer';
       link.textContent = reference.label;
@@ -2429,15 +2905,37 @@ function findPrintRow(line: number): HTMLElement | null {
   return printRowsByLine.get(line) ?? null;
 }
 
-interface OutputFocus {
-  kind: 'trace' | 'print';
-  line: number;
-  targetLine?: number;
-}
+type OutputFocus =
+  | { kind: 'trace'; line: number; targetLine?: number }
+  | { kind: 'print'; line: number }
+  | { kind: 'diagnostic'; index: number }
+  | { kind: 'stack'; diagnosticIndex: number; frameIndex: number };
 
 function captureOutputFocus(): OutputFocus | null {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement)) return null;
+
+  const stackLink = active.closest<HTMLElement>('.stack-link');
+  if (stackLink && otherOutput.contains(stackLink)) {
+    const diagnostic = stackLink.closest<HTMLElement>('.diagnostic');
+    const diagnosticIndex = Number(diagnostic?.dataset.diagnosticIndex);
+    const frameIndex = Number(stackLink.dataset.frameIndex);
+    if (
+      Number.isInteger(diagnosticIndex) &&
+      diagnosticIndex >= 0 &&
+      Number.isInteger(frameIndex) &&
+      frameIndex >= 0
+    )
+      return { kind: 'stack', diagnosticIndex, frameIndex };
+  }
+
+  const diagnosticButton = active.closest<HTMLElement>('.diagnostic-main');
+  if (diagnosticButton && otherOutput.contains(diagnosticButton)) {
+    const index = Number(diagnosticButton.dataset.diagnosticIndex);
+    if (Number.isInteger(index) && index >= 0)
+      return { kind: 'diagnostic', index };
+  }
+
   const printRow = active.closest<HTMLElement>('.print-line');
   if (printRow && printOutput.contains(printRow)) {
     const line = Number(printRow.dataset.line);
@@ -2445,6 +2943,7 @@ function captureOutputFocus(): OutputFocus | null {
       ? { kind: 'print', line }
       : null;
   }
+
   const target = active.closest<HTMLElement>('.trace-target');
   const lineElement = active.closest<HTMLElement>('.trace-line');
   const row = (target ?? lineElement)?.closest<HTMLElement>('.trace-row');
@@ -2461,40 +2960,70 @@ function captureOutputFocus(): OutputFocus | null {
   return Number.isInteger(line) && line > 0 ? { kind: 'trace', line } : null;
 }
 
+function findOutputFocusTarget(focus: OutputFocus): HTMLElement | null {
+  if (focus.kind === 'print') return findPrintRow(focus.line);
+  if (focus.kind === 'diagnostic') {
+    return otherOutput.querySelector<HTMLElement>(
+      `.diagnostic-main[data-diagnostic-index="${focus.index}"]:not(:disabled)`,
+    );
+  }
+  if (focus.kind === 'stack') {
+    return otherOutput.querySelector<HTMLElement>(
+      `.diagnostic[data-diagnostic-index="${focus.diagnosticIndex}"] .stack-link[data-frame-index="${focus.frameIndex}"]`,
+    );
+  }
+  if (focus.targetLine !== undefined) {
+    const target = otherOutput.querySelector<HTMLElement>(
+      `.trace-row[data-target-line="${focus.targetLine}"] .trace-target`,
+    );
+    if (target) return target;
+  }
+  const row = findTraceRow(focus.line);
+  return (
+    row?.querySelector<HTMLButtonElement>('.trace-line:not(:disabled)') ?? null
+  );
+}
+
 function restoreOutputFocus(focus: OutputFocus | null): void {
   if (!focus) return;
   const active = document.activeElement;
   if (active && active !== document.body && active !== document.documentElement)
     return;
-  if (focus.kind === 'print') {
-    const row = findPrintRow(focus.line);
-    if (row) {
-      row.focus();
-      return;
-    }
-    document.getElementById('print-output-title')?.focus();
+  const target = findOutputFocusTarget(focus);
+  if (target) {
+    target.focus();
+    syncRovingForFocusedTarget(target);
     return;
   }
-  if (focus.targetLine !== undefined) {
-    const target = otherOutput.querySelector<HTMLButtonElement>(
-      `.trace-row[data-target-line="${focus.targetLine}"] .trace-target`,
-    );
-    if (target) {
-      target.focus();
-      return;
-    }
+  const fallback =
+    focus.kind === 'print'
+      ? document.getElementById('print-output-title')
+      : document.getElementById('other-output-title');
+  fallback?.focus();
+}
+
+function tryRestorePendingOutputFocus(): void {
+  if (!pendingOutputFocus) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== document.documentElement) {
+    pendingOutputFocus = null;
+    return;
   }
-  const row = findTraceRow(focus.line);
-  if (row) {
-    const line = row.querySelector<HTMLButtonElement>(
-      '.trace-line:not(:disabled)',
-    );
-    if (line) {
-      line.focus();
-      return;
-    }
+  const target = findOutputFocusTarget(pendingOutputFocus);
+  if (!target) return;
+  pendingOutputFocus = null;
+  target.focus();
+  syncRovingForFocusedTarget(target);
+}
+
+function syncRovingForFocusedTarget(target: HTMLElement): void {
+  const printRow = target.closest<HTMLElement>('.print-line');
+  if (printRow) {
+    setPrintTabStop(printRow);
+    return;
   }
-  document.getElementById('other-output-title')?.focus();
+  const row = target.closest<HTMLElement>('.trace-row');
+  if (row) setTraceTabStop(row);
 }
 
 function clearActiveOutput(): void {
@@ -2505,6 +3034,10 @@ function clearActiveOutput(): void {
 }
 
 function syncOutputForLine(line: number, scroll: boolean): boolean {
+  if (outputStale) {
+    clearActiveOutput();
+    return false;
+  }
   const traceRow = findTraceRow(line);
   if (traceRow) {
     activateTraceRow(traceRow);
@@ -2531,18 +3064,34 @@ function onEditorLineSelected(line: number): void {
 }
 
 function revealOutputLine(line: number): void {
+  if (
+    editorStackElement.inert &&
+    examplesPanel.classList.contains('is-open')
+  )
+    closeExamplesPanel(false);
   suppressOutputSync = true;
   editor.revealLine(line);
   suppressOutputSync = false;
 }
 
-function renderDiagnostic(diagnostic: Diagnostic): HTMLElement {
+function revealEditorLine(line: number): void {
+  if (
+    editorStackElement.inert &&
+    examplesPanel.classList.contains('is-open')
+  )
+    closeExamplesPanel(false);
+  editor.revealLine(line);
+}
+
+function renderDiagnostic(diagnostic: Diagnostic, index: number): HTMLElement {
   const article = element('article', `diagnostic diagnostic-${diagnostic.severity}`);
+  article.dataset.diagnosticIndex = String(index);
   const location = diagnostic.line
     ? `${diagnostic.line}${diagnostic.column ? `:${diagnostic.column}` : ''}`
     : '';
   const button = element('button', 'diagnostic-main') as HTMLButtonElement;
   button.type = 'button';
+  button.dataset.diagnosticIndex = String(index);
   const header = element('span', 'diagnostic-header');
   const severity = diagnostic.severity === 'warning' ? 'warning' : 'error';
   header.append(
@@ -2556,11 +3105,13 @@ function renderDiagnostic(diagnostic: Diagnostic): HTMLElement {
   );
   if (location) header.append(element('span', 'diagnostic-location', `line ${location}`));
   button.append(header);
-  const line =
-    diagnostic.line ??
-    diagnostic.frames?.find((frame) => (frame.line ?? 0) > 0)?.line;
-  if (line) {
-    button.addEventListener('click', () => editor.revealLine(line));
+  const line = Number.isInteger(diagnostic.line)
+    ? diagnostic.line
+    : diagnostic.frames?.find(
+        (frame) => Number.isInteger(frame.line) && (frame.line ?? 0) > 0,
+      )?.line;
+  if (line && Number.isInteger(line) && line > 0) {
+    button.addEventListener('click', () => revealEditorLine(line));
   } else {
     button.disabled = true;
   }
@@ -2569,23 +3120,26 @@ function renderDiagnostic(diagnostic: Diagnostic): HTMLElement {
   if (diagnostic.frames && diagnostic.frames.length > 0) {
     const frames = element('ol', 'stack');
     frames.setAttribute('role', 'list');
-    for (const frame of diagnostic.frames) {
+    diagnostic.frames.forEach((frame, frameIndex) => {
       const item = element('li', 'stack-frame');
-      if (frame.line) {
+      if (Number.isInteger(frame.line) && (frame.line ?? 0) > 0) {
         const frameButton = element(
           'button',
           'stack-link',
           `${frame.function || '<unknown>'}:${frame.line}`,
         ) as HTMLButtonElement;
         frameButton.type = 'button';
-        frameButton.addEventListener('click', () => editor.revealLine(frame.line ?? 1));
+        frameButton.dataset.frameIndex = String(frameIndex);
+        frameButton.addEventListener('click', () =>
+          revealEditorLine(frame.line ?? 1),
+        );
         item.append(frameButton);
       } else {
         item.append(element('span', 'muted', frame.function || '<unknown>'));
       }
       item.append(element('code', 'stack-instruction', frame.instruction));
       frames.append(item);
-    }
+    });
     article.append(frames);
   }
 
@@ -2609,14 +3163,27 @@ function element<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+async function fetchJson(path: string, timeout = 8000): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(new URL(path, document.baseURI), {
+      cache: 'no-cache',
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function loadCompletionCatalog(): Promise<CompletionCatalog> {
   try {
-    const response = await fetch(
-      new URL('completions.json', document.baseURI),
-      { cache: 'no-cache' },
-    );
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return (await response.json()) as CompletionCatalog;
+    const catalog = await fetchJson('completions.json');
+    if (!isCompletionCatalog(catalog))
+      throw new Error('invalid completion catalog');
+    return catalog;
   } catch (error) {
     console.warn('completion catalog is unavailable', error);
     return {
@@ -2632,6 +3199,7 @@ async function loadCompletionCatalog(): Promise<CompletionCatalog> {
 }
 
 function showLicenseMessage(message: string, retry = false): void {
+  const hadFocus = licensesBody.contains(document.activeElement);
   const content = element('div', 'licenses-message');
   const status = element('p', 'empty', message);
   status.setAttribute('role', 'status');
@@ -2647,6 +3215,7 @@ function showLicenseMessage(message: string, retry = false): void {
     content.append(button);
   }
   licensesBody.replaceChildren(content);
+  if (hadFocus) licensesClose.focus();
 }
 
 function renderLicenseCatalog(catalog: LicenseCatalog): void {
@@ -2677,18 +3246,21 @@ function renderLicenseCatalog(catalog: LicenseCatalog): void {
     );
     details.append(summary, licenseText);
     section.append(details);
-    const raw = document.createElement('a');
-    raw.className = 'license-raw';
-    raw.href = component.raw;
-    raw.target = '_blank';
-    raw.rel = 'noreferrer';
-    raw.title = 'Open in a new tab';
-    raw.setAttribute(
-      'aria-label',
-      `Open raw license text for ${component.title} in a new tab`,
-    );
-    raw.textContent = 'Open raw license text';
-    section.append(raw);
+    const rawHref = sameOriginHref(component.raw);
+    if (rawHref) {
+      const raw = document.createElement('a');
+      raw.className = 'license-raw';
+      raw.href = component.raw;
+      raw.target = '_blank';
+      raw.rel = 'noreferrer';
+      raw.title = 'Open in a new tab';
+      raw.setAttribute(
+        'aria-label',
+        `Open raw license text for ${component.title} in a new tab`,
+      );
+      raw.textContent = 'Open raw license text';
+      section.append(raw);
+    }
     fragment.append(section);
   }
 
@@ -2770,14 +3342,50 @@ function renderLicenseCatalog(catalog: LicenseCatalog): void {
   licensesBody.replaceChildren(fragment);
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isLicenseCatalog(value: unknown): value is LicenseCatalog {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Partial<LicenseCatalog>;
-  return (
-    Array.isArray(candidate.core) &&
-    !!candidate.frontend &&
-    Array.isArray(candidate.frontend.packages) &&
-    Array.isArray(candidate.frontend.licenseGroups)
+  if (!isPlainRecord(value) || !isPlainRecord(value.frontend)) return false;
+  const { core, frontend } = value;
+  if (!Array.isArray(core) || !Array.isArray(frontend.packages) || !Array.isArray(frontend.licenseGroups))
+    return false;
+  if (
+    !core.every(
+      (item) =>
+        isPlainRecord(item) &&
+        typeof item.id === 'string' &&
+        typeof item.title === 'string' &&
+        typeof item.description === 'string' &&
+        typeof item.license === 'string' &&
+        typeof item.raw === 'string' &&
+        typeof item.text === 'string',
+    )
+  )
+    return false;
+  if (
+    !frontend.packages.every(
+      (item) =>
+        isPlainRecord(item) &&
+        typeof item.name === 'string' &&
+        typeof item.version === 'string' &&
+        typeof item.license === 'string',
+    )
+  )
+    return false;
+  return frontend.licenseGroups.every(
+    (item) =>
+      isPlainRecord(item) &&
+      typeof item.license === 'string' &&
+      typeof item.text === 'string' &&
+      Array.isArray(item.packages) &&
+      item.packages.every(
+        (pkg) =>
+          isPlainRecord(pkg) &&
+          typeof pkg.name === 'string' &&
+          typeof pkg.version === 'string',
+      ),
   );
 }
 
@@ -2788,11 +3396,7 @@ async function loadLicenseCatalog(): Promise<void> {
   }
   if (licenseCatalogPromise) return;
   const request = (async () => {
-    const response = await fetch(new URL('licenses.json', document.baseURI), {
-      cache: 'no-cache',
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = (await response.json()) as unknown;
+    const data = await fetchJson('licenses.json', 10_000);
     if (!isLicenseCatalog(data)) throw new Error('invalid license catalog');
     return data;
   })();
@@ -2842,23 +3446,48 @@ function setupDialogLightDismiss(dialog: HTMLDialogElement): void {
   });
 }
 
+function isStringMap(value: unknown): value is Record<string, string> {
+  return (
+    isPlainRecord(value) &&
+    Object.values(value).every((item) => typeof item === 'string')
+  );
+}
+
+function isLangRefIndex(value: unknown): value is LangRefIndex {
+  if (!isPlainRecord(value)) return false;
+  return (
+    typeof value.baseUrl === 'string' &&
+    isStringMap(value.instructions) &&
+    isStringMap(value.intrinsics) &&
+    isStringMap(value.keywords) &&
+    isStringMap(value.metadata) &&
+    isPlainRecord(value.instructionKeywords) &&
+    Object.values(value.instructionKeywords).every(
+      (item) =>
+        Array.isArray(item) && item.every((name) => typeof name === 'string'),
+    ) &&
+    externalHref(value.baseUrl, ['llvm.org', 'www.llvm.org']) !== null
+  );
+}
+
+function isBuildInfo(value: unknown): value is BuildInfo {
+  if (!isPlainRecord(value)) return false;
+  return (
+    typeof value.llvmVersion === 'string' &&
+    typeof value.llvmCommit === 'string' &&
+    typeof value.llvmCommitShort === 'string' &&
+    typeof value.llvmCommitDate === 'string' &&
+    typeof value.buildTime === 'string' &&
+    typeof value.emscriptenVersion === 'string' &&
+    typeof value.wasmBytes === 'number' &&
+    Number.isFinite(value.wasmBytes)
+  );
+}
+
 async function loadLangRefIndex(): Promise<LangRefIndex | null> {
   try {
-    const response = await fetch(new URL('langref.json', document.baseURI), {
-      cache: 'no-cache',
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const index = (await response.json()) as LangRefIndex;
-    if (
-      typeof index.baseUrl !== 'string' ||
-      typeof index.instructions !== 'object' ||
-      typeof index.intrinsics !== 'object' ||
-      typeof index.keywords !== 'object' ||
-      typeof index.metadata !== 'object' ||
-      typeof index.instructionKeywords !== 'object'
-    ) {
-      throw new Error('invalid LangRef index');
-    }
+    const index = await fetchJson('langref.json', 10_000);
+    if (!isLangRefIndex(index)) throw new Error('invalid LangRef index');
     return index;
   } catch (error) {
     console.warn('LangRef index is unavailable', error);
@@ -2868,15 +3497,31 @@ async function loadLangRefIndex(): Promise<LangRefIndex | null> {
 
 async function loadBuildInfo(): Promise<void> {
   try {
-    const response = await fetch(new URL('build-info.json', document.baseURI), {
-      cache: 'no-cache',
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const info = (await response.json()) as BuildInfo;
+    const info = await fetchJson('build-info.json', 5000);
+    if (!isBuildInfo(info)) throw new Error('invalid build info');
     currentBuildInfo = info;
     renderBuildInfo(info);
   } catch {
     buildInfoElement.textContent = 'development build';
+  }
+}
+
+function externalHref(value: string, hosts: string[]): string | null {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || !hosts.includes(url.hostname)) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function sameOriginHref(value: string): string | null {
+  try {
+    const url = new URL(value, document.baseURI);
+    return url.origin === window.location.origin ? url.href : null;
+  } catch {
+    return null;
   }
 }
 
@@ -2886,10 +3531,13 @@ function renderBuildInfo(info: BuildInfo): void {
     element('span', 'build-item', `LLVM ${info.llvmVersion}`),
     element('span', 'build-separator', '·'),
   );
-  if (info.llvmCommit) {
+  const commitHref = /^[0-9a-f]{40}$/i.test(info.llvmCommit)
+    ? `https://github.com/llvm/llvm-project/commit/${info.llvmCommit}`
+    : null;
+  if (commitHref) {
     const link = document.createElement('a');
     link.className = 'text-link';
-    link.href = `https://github.com/llvm/llvm-project/commit/${info.llvmCommit}`;
+    link.href = commitHref;
     link.target = '_blank';
     link.rel = 'noreferrer';
     link.title = 'Open this LLVM commit in a new tab';

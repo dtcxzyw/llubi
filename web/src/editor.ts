@@ -31,6 +31,7 @@ import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
 import {
   EditorSelection,
   EditorState,
+  Prec,
   StateEffect,
   StateField,
 } from '@codemirror/state';
@@ -362,7 +363,12 @@ export function createEditor(
   catalog: CompletionCatalog,
   onLineClick?: (line: number) => boolean,
   onLineSelect?: (line: number) => void,
+  onRunShortcut?: () => void,
 ): EditorController {
+  const runShortcut = () => {
+    onRunShortcut?.();
+    return true;
+  };
   const view = new EditorView({
     parent,
     state: EditorState.create({
@@ -381,6 +387,8 @@ export function createEditor(
         indentService.of(llvmIndent),
         EditorView.contentAttributes.of({
           'aria-label': 'LLVM IR editor',
+          'aria-description':
+            'Tab inserts indentation. Press Escape, then Tab to move focus out of the editor.',
           tabindex: '0',
           'data-gramm': 'false',
           'data-gramm_editor': 'false',
@@ -404,6 +412,22 @@ export function createEditor(
           maxRenderedOptions: 80,
         }),
         syntaxHighlighting(highlightStyle),
+        Prec.highest(
+          keymap.of([
+            { key: 'Mod-Enter', run: runShortcut },
+            { key: 'Ctrl-Enter', run: runShortcut },
+            {
+              key: 'Alt-Enter',
+              run: (view) => {
+                if (!onLineClick) return false;
+                const line = view.state.doc.lineAt(
+                  view.state.selection.main.head,
+                ).number;
+                return onLineClick(line);
+              },
+            },
+          ]),
+        ),
         keymap.of([
           ...closeBracketsKeymap,
           ...completionKeymap,
@@ -429,7 +453,10 @@ export function createEditor(
   if (onLineClick) {
     view.dom
       .querySelector('.cm-lineNumbers')
-      ?.setAttribute('title', 'Click a line number to jump to its verbose trace');
+      ?.setAttribute(
+        'title',
+        'Click a line number or press Alt+Enter to jump to its verbose trace',
+      );
     view.dom.addEventListener('mousedown', (event) => {
       const target = event.target as HTMLElement | null;
       const gutterElement = target?.closest<HTMLElement>(
@@ -472,7 +499,12 @@ export function createEditor(
       const lines = [];
       for (const diagnostic of diagnostics) {
         const lineNumber = lineForDiagnostic(diagnostic);
-        if (!lineNumber || lineNumber > view.state.doc.lines) continue;
+        if (
+          !Number.isInteger(lineNumber) ||
+          lineNumber < 1 ||
+          lineNumber > view.state.doc.lines
+        )
+          continue;
         const line = view.state.doc.line(lineNumber);
         const column = Math.max(1, diagnostic.column ?? 1);
         const from = Math.min(line.to, line.from + column - 1);
@@ -488,7 +520,12 @@ export function createEditor(
         });
         lines.push(lineNumber);
         for (const frame of diagnostic.frames ?? []) {
-          if (frame.line) lines.push(frame.line);
+          if (
+            Number.isInteger(frame.line) &&
+            (frame.line ?? 0) > 0 &&
+            (frame.line ?? 0) <= view.state.doc.lines
+          )
+            lines.push(frame.line as number);
         }
       }
       view.dispatch(setDiagnostics(view.state, cmDiagnostics));

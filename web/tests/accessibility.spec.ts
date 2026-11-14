@@ -8,7 +8,6 @@ const FOREGROUNDS = [
   'text',
   'muted',
   'accent',
-  'accent-2',
   'ok',
   'warn',
   'error',
@@ -703,6 +702,134 @@ test('keeps the obscured editor out of the narrow examples overlay', async ({
     'aria-hidden',
     'true',
   );
+  expect(
+    await page
+      .locator('.editor-stack')
+      .evaluate((element) => (element as HTMLElement).inert),
+  ).toBe(false);
+});
+
+
+test('keeps the theme picker named when its label is hidden', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  const page = await context.newPage();
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await expect(page.getByRole('combobox', { name: 'Theme' })).toBeVisible();
+  await context.close();
+});
+
+test('keeps the editor pane header usable at a narrow split', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '32px';
+  });
+  await page.locator('#splitter').focus();
+  await page.keyboard.press('Home');
+
+  const geometry = await page.evaluate(() => {
+    const meta = document.getElementById('editor-meta')!.getBoundingClientRect();
+    const button = document
+      .getElementById('examples-toggle')!
+      .getBoundingClientRect();
+    const pane = document.querySelector('.editor-pane')!.getBoundingClientRect();
+    return {
+      overlap: !(
+        meta.right <= button.left ||
+        meta.left >= button.right ||
+        meta.bottom <= button.top ||
+        meta.top >= button.bottom
+      ),
+      buttonRight: button.right,
+      paneRight: pane.right,
+    };
+  });
+  expect(geometry.overlap).toBe(false);
+  expect(geometry.buttonRight).toBeLessThanOrEqual(geometry.paneRight + 1);
+
+  await page.locator('#examples-toggle').click();
+  await expect(page.locator('#examples-panel')).toHaveClass(/is-open/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#examples-panel')).not.toHaveClass(/is-open/);
+});
+
+test('uses an overlay examples drawer when the editor pane is narrow', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.locator('#splitter').focus();
+  await page.keyboard.press('Home');
+
+  const editorWidthBefore = await page
+    .locator('#editor')
+    .evaluate((element) => element.getBoundingClientRect().width);
+  await page.locator('#examples-toggle').click();
+  await expect(page.locator('#examples-panel')).toHaveClass(/is-open/);
+  const editorWidthAfter = await page
+    .locator('#editor')
+    .evaluate((element) => element.getBoundingClientRect().width);
+  expect(editorWidthAfter).toBeGreaterThan(80);
+  expect(Math.abs(editorWidthBefore - editorWidthAfter)).toBeLessThanOrEqual(1);
+  expect(
+    await page
+      .locator('.editor-stack')
+      .evaluate((element) => (element as HTMLElement).inert),
+  ).toBe(true);
+});
+
+
+test('keeps output usable with touch targets at 200% text', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 320, height: 480 },
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '32px';
+  });
+  const metrics = await page.evaluate(() => {
+    const pane = document.querySelector('.output-pane')!.getBoundingClientRect();
+    const header = document
+      .querySelector('.output-pane .pane-header')!
+      .getBoundingClientRect();
+    const output = document.getElementById('output')!.getBoundingClientRect();
+    return {
+      paneHeight: pane.height,
+      headerHeight: header.height,
+      outputHeight: output.height,
+    };
+  });
+  expect(metrics.outputHeight).toBeGreaterThan(160);
+  expect(metrics.headerHeight).toBeLessThan(metrics.paneHeight * 0.7);
+  await context.close();
+});
+
+test('closes the overlay before focusing the editor from the skip link', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('./');
+  await expect(page.locator('#status')).toHaveClass(/status-ok/);
+  await page.locator('#examples-toggle').click();
+  await expect(page.locator('#examples-panel')).toHaveClass(/is-open/);
+  await page.getByRole('link', { name: 'Skip to LLVM IR editor' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.cm-content')).toBeFocused();
+  await expect(page.locator('#examples-panel')).not.toHaveClass(/is-open/);
   expect(
     await page
       .locator('.editor-stack')

@@ -189,6 +189,129 @@ export interface WorkerRequest {
 
 export interface WorkerResponse {
   id: number;
+  started?: boolean;
   result?: RunResult;
   error?: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function isOptionalInteger(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isInteger(value));
+}
+
+function isStackFrame(value: unknown): value is StackFrame {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.function === 'string' &&
+    (value.instruction === undefined || typeof value.instruction === 'string') &&
+    isOptionalInteger(value.line) &&
+    isOptionalInteger(value.column)
+  );
+}
+
+function isDiagnostic(value: unknown): value is Diagnostic {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.phase !== 'string' ||
+    typeof value.severity !== 'string' ||
+    typeof value.message !== 'string' ||
+    !isOptionalInteger(value.line) ||
+    !isOptionalInteger(value.column) ||
+    (value.detail !== undefined && typeof value.detail !== 'string') ||
+    (value.kind !== undefined && typeof value.kind !== 'string')
+  )
+    return false;
+  return value.frames === undefined || (
+    Array.isArray(value.frames) && value.frames.every(isStackFrame)
+  );
+}
+
+function isTraceEntry(value: unknown): value is TraceEntry {
+  if (!isRecord(value)) return false;
+  return (
+    (value.line === undefined || (typeof value.line === 'number' && Number.isInteger(value.line))) &&
+    (value.kind === undefined || typeof value.kind === 'string') &&
+    typeof value.text === 'string' &&
+    isOptionalInteger(value.targetLine) &&
+    (value.targetName === undefined || typeof value.targetName === 'string')
+  );
+}
+
+export function isRunResult(value: unknown): value is RunResult {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.ok !== 'boolean' ||
+    typeof value.stdout !== 'string' ||
+    typeof value.stderr !== 'string' ||
+    typeof value.truncated !== 'boolean' ||
+    typeof value.durationMs !== 'number' ||
+    !Number.isFinite(value.durationMs) ||
+    !isRecord(value.exit) ||
+    typeof value.exit.kind !== 'string' ||
+    typeof value.exit.code !== 'number' ||
+    !Number.isInteger(value.exit.code) ||
+    !Array.isArray(value.trace) ||
+    !value.trace.every(isTraceEntry) ||
+    !Array.isArray(value.diagnostics) ||
+    !value.diagnostics.every(isDiagnostic)
+  )
+    return false;
+  return true;
+}
+
+export function isWorkerRequest(value: unknown): value is WorkerRequest {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'number' &&
+    Number.isInteger(value.id) &&
+    typeof value.ir === 'string' &&
+    isRecord(value.options)
+  );
+}
+
+export function isWorkerResponse(value: unknown): value is WorkerResponse {
+  if (!isRecord(value) || typeof value.id !== 'number' || !Number.isInteger(value.id))
+    return false;
+  if (value.started !== undefined && typeof value.started !== 'boolean') return false;
+  if (value.error !== undefined && typeof value.error !== 'string') return false;
+  if (value.result !== undefined && !isRunResult(value.result)) return false;
+  return value.started === true || value.error !== undefined || value.result !== undefined;
+}
+
+export function isCompletionCatalog(value: unknown): value is CompletionCatalog {
+  if (!isRecord(value)) return false;
+  return (
+    isStringArray(value.keywords) &&
+    isStringArray(value.instructions) &&
+    isStringArray(value.types) &&
+    isStringArray(value.attributes) &&
+    isStringArray(value.metadata) &&
+    isStringArray(value.libcalls) &&
+    Array.isArray(value.intrinsics) &&
+    value.intrinsics.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.name === 'string' &&
+        typeof item.overloaded === 'boolean',
+    )
+  );
+}
+
+export function isExampleCatalog(value: unknown): value is ExampleCatalog {
+  if (!isRecord(value) || !Array.isArray(value.examples)) return false;
+  return value.examples.every(
+    (item) =>
+      isRecord(item) &&
+      typeof item.name === 'string' &&
+      typeof item.ir === 'string' &&
+      (item.run === undefined || typeof item.run === 'string') &&
+      (item.options === undefined || isRecord(item.options)),
+  );
 }
