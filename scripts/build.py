@@ -79,8 +79,8 @@ def resolve_llvm_source(value: str | None) -> Path:
     path = Path(source).expanduser().resolve()
     if not (path / "llvm" / "CMakeLists.txt").is_file():
         die(f"{path} does not look like an llvm-project checkout")
-    if not (path / "llvm" / "tools" / "llubi" / "lib").is_dir():
-        die(f"{path} does not contain llvm/tools/llubi")
+    if not (path / "llvm" / "lib" / "UBAwareInterpreter").is_dir():
+        die(f"{path} does not contain llvm/lib/UBAwareInterpreter")
     return path
 
 

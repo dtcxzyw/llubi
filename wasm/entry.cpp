@@ -6,15 +6,14 @@
 //===----------------------------------------------------------------------===//
 //
 // This file exposes a small, stable C API for the browser playground.  The
-// interpreter itself lives in llvm/tools/llubi/lib; this file only parses
-// options, assembles the module, runs it, and turns the results into JSON.
+// interpreter itself lives in llvm/lib/UBAwareInterpreter; this file only
+// parses options, assembles the module, runs it, and turns the results into
+// JSON.
 //
 //===----------------------------------------------------------------------===//
 
 #include "handler.h"
 
-#include "lib/Context.h"
-#include "lib/Value.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -35,6 +34,8 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/UBAwareInterpreter/Context.h"
+#include "llvm/UBAwareInterpreter/Value.h"
 
 #include <emscripten.h>
 

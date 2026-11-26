@@ -28,7 +28,7 @@ an LLVM checkout and does not hard-code a path to one.
 
 The repository does not contain an LLVM checkout and does not hard-code a path
 to one. Point the scripts at any `llvm-project` checkout that contains
-`llvm/tools/llubi`.
+`llvm/lib/UBAwareInterpreter`.
 
 ```bash
 # One-time toolchain setup: pinned Node.js + Emscripten in a cache directory.

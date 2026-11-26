@@ -4,7 +4,8 @@
 #   -DLLVM_EXTERNAL_LLUBI_WEB_SOURCE_DIR=/path/to/llubi/wasm
 #
 # The target links directly against LLVMUBAwareInterpreter from
-# llvm/tools/llubi/lib, so no llubi sources are copied into this repository.
+# llvm/lib/UBAwareInterpreter, so no llubi sources are copied into this
+# repository.
 
 add_executable(llubi_web
   entry.cpp
@@ -17,7 +18,6 @@ set_target_properties(llubi_web PROPERTIES
   )
 
 target_include_directories(llubi_web PRIVATE
-  "${LLVM_MAIN_SRC_DIR}/tools/llubi"
   "${CMAKE_CURRENT_SOURCE_DIR}"
   )
 

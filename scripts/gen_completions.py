@@ -183,7 +183,7 @@ def main() -> None:
     )
     libcalls = parse_libcalls(
         generated / "Analysis" / "TargetLibraryInfo.inc",
-        llvm_lib / "tools" / "llubi" / "lib" / "Library.cpp",
+        llvm_lib / "lib" / "UBAwareInterpreter" / "Library.cpp",
     )
 
     data = {

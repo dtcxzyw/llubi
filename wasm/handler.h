@@ -8,10 +8,10 @@
 #ifndef LLUBI_WEB_HANDLER_H
 #define LLUBI_WEB_HANDLER_H
 
-#include "lib/Context.h"
-#include "lib/Value.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/UBAwareInterpreter/Context.h"
+#include "llvm/UBAwareInterpreter/Value.h"
 
 #include <cstddef>
 #include <string>

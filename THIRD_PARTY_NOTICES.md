@@ -6,7 +6,8 @@ playground also redistributes the components below.
 ## LLVM Project and llubi
 
 The WebAssembly interpreter is compiled from the LLVM Project, including
-`llvm/tools/llubi`, the LLVM libraries it links, and the LLVM runtime libraries
+`llvm/lib/UBAwareInterpreter` and `llvm/tools/llubi`, the LLVM libraries it
+links, and the LLVM runtime libraries
 provided by Emscripten (such as compiler-rt, libc++, libc++abi, and libunwind).
 The completion, example, and LangRef catalogs shipped by the playground are
 generated from LLVM source files, tests, and documentation.
