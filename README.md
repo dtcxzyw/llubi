@@ -8,6 +8,9 @@ executed entirely in the browser without a backend.
 
 **Visit:** https://dtcxzyw.github.io/llubi/
 
+If you want to share an llubi link, you can use the
+[Alive2 Compiler Explorer](https://alive2.llvm.org/ce/) instead.
+
 Learn more about llubi in the LLVM command guide:
 https://llvm.org/docs/CommandGuide/llubi.html
 
