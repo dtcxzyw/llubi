@@ -31,6 +31,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/LibraryOptionsContext.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
@@ -439,16 +440,17 @@ std::string runLlubi(StringRef IR, StringRef OptionsText) {
   StderrCapture Capture;
   bool Capturing = Capture.begin();
 
-  LLVMContext Context;
   const char *Args[] = {"llubi-web"};
   std::string CommandLineError;
   raw_string_ostream CommandLineOS(CommandLineError);
-  if (!cl::parseCommandLineOptions(Context.getLibraryOptions(), Args,
+  cl::LibraryOptionsContext LibraryOptions;
+  if (!cl::parseCommandLineOptions(LibraryOptions, Args,
                                    /*Overview=*/"", &CommandLineOS)) {
     CommandLineOS.flush();
     return makeFailure("options", "failed to initialize LLVM options",
                        /*Line=*/0, /*Column=*/0, CommandLineError);
   }
+  LLVMContext Context(&LibraryOptions);
 
   json::Array Diagnostics;
   auto AddDiagnostic = [&](StringRef Phase, StringRef Severity,
